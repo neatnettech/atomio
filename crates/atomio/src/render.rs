@@ -1381,12 +1381,15 @@ impl AtomioWindow {
         use network::{RequestState, ResourceKind};
 
         let total = self.network.len();
+        let total_size = network::format_bytes(self.network.total_bytes());
         let header = div()
             .px_3()
             .py_1()
             .text_xs()
             .text_color(rgb(theme::TX_3))
-            .child(format!("{total} requests · cmd+shift+p Network: Clear"));
+            .child(format!(
+                "{total} requests · {total_size} · cmd+shift+p Network: Clear"
+            ));
 
         let mut list = div().flex().flex_col();
         let all: Vec<_> = self.network.iter().cloned().collect();
@@ -1471,6 +1474,12 @@ impl AtomioWindow {
                                 .text_color(rgb(status_col))
                                 .child(status_str),
                         )
+                        .child(
+                            div()
+                                .w(px(56.0))
+                                .text_color(rgb(theme::TX_4))
+                                .child(req.size_label()),
+                        )
                         .child(div().w(px(48.0)).text_color(rgb(theme::TX_4)).child(timing))
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
                             this.selected_request = Some(id_for_click.clone());
@@ -1520,7 +1529,11 @@ impl AtomioWindow {
             }
         }
         if !req.resp_headers.is_empty() {
-            detail = detail.child(div().text_color(rgb(theme::TX_3)).pt_1().child("Response"));
+            let mut resp_header = "Response".to_string();
+            if let Some(bytes) = req.encoded_bytes() {
+                resp_header = format!("Response · {}", network::format_bytes(bytes));
+            }
+            detail = detail.child(div().text_color(rgb(theme::TX_3)).pt_1().child(resp_header));
             for (k, v) in req.resp_headers.iter().take(8) {
                 detail = detail.child(
                     div()
