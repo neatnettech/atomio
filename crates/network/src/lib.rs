@@ -58,6 +58,22 @@ impl Method {
             Method::Other => "???",
         }
     }
+
+    /// Full upper-case method name. Distinct from [`Method::label`], which
+    /// abbreviates `DELETE` -> `DEL` and `OPTIONS` -> `OPT` so the column
+    /// stays narrow. Used for filter matching.
+    pub fn canonical(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
+            Method::Head => "HEAD",
+            Method::Options => "OPTIONS",
+            Method::Other => "",
+        }
+    }
 }
 
 /// Resource type bucket from CDP `Network.requestWillBeSent.type`.
@@ -297,6 +313,36 @@ impl NetworkRegistry {
     /// Iterate over all captured requests in arrival order.
     pub fn iter(&self) -> impl Iterator<Item = &NetworkRequest> {
         self.items.iter()
+    }
+
+    /// Iterate over captured requests whose URL or method matches `query`
+    /// (case-insensitive substring). An empty / whitespace-only query
+    /// returns every request, so callers can pass the raw filter string
+    /// without conditional branching.
+    pub fn iter_filtered<'a>(
+        &'a self,
+        query: &'a str,
+    ) -> impl Iterator<Item = &'a NetworkRequest> + 'a {
+        let trimmed = query.trim();
+        let needle = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_lowercase())
+        };
+        self.items.iter().filter(move |req| match &needle {
+            None => true,
+            Some(n) => {
+                req.url.to_lowercase().contains(n)
+                    || req.method.canonical().to_lowercase().contains(n)
+            }
+        })
+    }
+
+    /// Number of requests matching `query`. Cheaper to call than collecting
+    /// from [`Self::iter_filtered`] when only the count is needed (header
+    /// chip).
+    pub fn count_filtered(&self, query: &str) -> usize {
+        self.iter_filtered(query).count()
     }
 
     pub fn len(&self) -> usize {
@@ -614,6 +660,107 @@ mod tests {
         .unwrap();
         assert_eq!(reg.get("f").unwrap().encoded_bytes(), Some(0));
         assert_eq!(reg.get("f").unwrap().size_label(), "0 B");
+    }
+
+    #[test]
+    fn iter_filtered_empty_query_matches_all() {
+        let mut reg = NetworkRegistry::new();
+        let urls = [
+            "https://api.example.com/users",
+            "https://cdn.example.com/logo.png",
+            "https://other.dev/x",
+        ];
+        for (i, u) in urls.iter().enumerate() {
+            reg.on_request_will_be_sent(&serde_json::json!({
+                "requestId": format!("r{i}"),
+                "request": {"url": u, "method": "GET"},
+                "timestamp": 0.0,
+            }))
+            .unwrap();
+        }
+        assert_eq!(reg.iter_filtered("").count(), 3);
+        assert_eq!(reg.iter_filtered("   ").count(), 3);
+    }
+
+    #[test]
+    fn iter_filtered_url_substring_case_insensitive() {
+        let mut reg = NetworkRegistry::new();
+        for (i, u) in [
+            "https://api.example.com/Users",
+            "https://api.example.com/posts",
+            "https://CDN.example.com/logo.png",
+        ]
+        .iter()
+        .enumerate()
+        {
+            reg.on_request_will_be_sent(&serde_json::json!({
+                "requestId": format!("r{i}"),
+                "request": {"url": u, "method": "GET"},
+                "timestamp": 0.0,
+            }))
+            .unwrap();
+        }
+        let matches: Vec<_> = reg.iter_filtered("users").map(|r| r.url.clone()).collect();
+        assert_eq!(matches, vec!["https://api.example.com/Users"]);
+        // CDN matches case-insensitively regardless of source casing.
+        assert_eq!(reg.iter_filtered("cdn").count(), 1);
+        assert_eq!(reg.iter_filtered("EXAMPLE").count(), 3);
+    }
+
+    #[test]
+    fn iter_filtered_method_match() {
+        let mut reg = NetworkRegistry::new();
+        for (i, (m, u)) in [
+            ("GET", "https://a/1"),
+            ("POST", "https://a/2"),
+            ("DELETE", "https://a/3"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            reg.on_request_will_be_sent(&serde_json::json!({
+                "requestId": format!("r{i}"),
+                "request": {"url": u, "method": m},
+                "timestamp": 0.0,
+            }))
+            .unwrap();
+        }
+        assert_eq!(reg.iter_filtered("post").count(), 1);
+        assert_eq!(reg.iter_filtered("DELETE").count(), 1);
+    }
+
+    #[test]
+    fn iter_filtered_no_match_returns_empty() {
+        let mut reg = NetworkRegistry::new();
+        reg.on_request_will_be_sent(&serde_json::json!({
+            "requestId": "r",
+            "request": {"url": "https://a/1", "method": "GET"},
+            "timestamp": 0.0,
+        }))
+        .unwrap();
+        assert_eq!(reg.iter_filtered("ghosts").count(), 0);
+        assert_eq!(reg.count_filtered("ghosts"), 0);
+    }
+
+    #[test]
+    fn count_filtered_matches_iter_filtered_len() {
+        let mut reg = NetworkRegistry::new();
+        for i in 0..5 {
+            reg.on_request_will_be_sent(&serde_json::json!({
+                "requestId": format!("r{i}"),
+                "request": {
+                    "url": format!("https://a/{}", if i % 2 == 0 { "even" } else { "odd" }),
+                    "method": "GET",
+                },
+                "timestamp": 0.0,
+            }))
+            .unwrap();
+        }
+        assert_eq!(reg.count_filtered("even"), 3);
+        assert_eq!(
+            reg.count_filtered("even"),
+            reg.iter_filtered("even").count()
+        );
     }
 
     #[test]

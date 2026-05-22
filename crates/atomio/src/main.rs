@@ -268,6 +268,10 @@ struct AtomioWindow {
     network: NetworkRegistry,
     /// Selected request id in the network pane.
     selected_request: Option<String>,
+    /// Active filter substring for the network list. `None` means show all;
+    /// `Some(query)` runs `NetworkRegistry::iter_filtered(query)` over the
+    /// request list and surfaces a chip in the pane header.
+    network_filter: Option<String>,
     /// React component tree.
     components: ComponentTree,
     /// Selected node in the components pane.
@@ -381,6 +385,8 @@ fn build_command_registry() -> CommandRegistry {
     reg.register("Terminal: Next Tab", "terminal_next_tab");
     reg.register("Terminal: Previous Tab", "terminal_prev_tab");
     reg.register("Network: Clear", "clear_network");
+    reg.register("Network: Filter", "network_filter");
+    reg.register("Network: Clear Filter", "network_clear_filter");
     reg.register("Components: Load Demo Tree", "components_load_demo");
     reg.register("Components: Clear", "components_clear");
     reg.register("Profiler: Refresh Metrics", "profiler_refresh");
@@ -764,10 +770,10 @@ impl AtomioWindow {
 
     /// Snapshot the filesystem mtime of `path` into
     /// `last_loaded_mtime`. Used as the baseline that
-    /// [`check_for_external_buffer_edit`] compares against on each
-    /// workspace tick. Failing to read mtime is silent -- the worst
-    /// case is one missed auto-reload, which the user can always
-    /// fix with the revert command.
+    /// [`Self::check_for_external_buffer_edit`] compares against on
+    /// each workspace tick. Failing to read mtime is silent -- the
+    /// worst case is one missed auto-reload, which the user can
+    /// always fix with the revert command.
     fn record_loaded_mtime(&mut self, path: &Path) {
         self.last_loaded_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     }
@@ -1085,11 +1091,18 @@ impl AtomioWindow {
         //   `=expr` -- add watch
         //   `?expr` -- set conditional breakpoint at cursor line
         //   `!expr` -- set logpoint at cursor line (logs `expr`, never halts)
+        //   `/text` -- filter the network list by URL / method substring
         if let Some(rest) = query.strip_prefix('=') {
             let expr = rest.trim();
             if !expr.is_empty() {
                 self.add_watch(expr.to_string(), cx);
             }
+            self.palette_selected = 0;
+            cx.notify();
+            return;
+        }
+        if let Some(rest) = query.strip_prefix('/') {
+            self.set_network_filter(rest.trim());
             self.palette_selected = 0;
             cx.notify();
             return;
@@ -1153,6 +1166,20 @@ impl AtomioWindow {
             "show_console" => self.on_show_console(&ShowConsole, window, cx),
             "show_network" => self.on_show_network(&ShowNetwork, window, cx),
             "clear_network" => self.on_clear_network(&ClearNetwork, window, cx),
+            "network_filter" => {
+                let seed = self
+                    .network_filter
+                    .as_deref()
+                    .map(|q| format!("/{q}"))
+                    .unwrap_or_else(|| "/".to_string());
+                self.palette_query = Some(seed);
+                self.palette_selected = 0;
+                cx.notify();
+            }
+            "network_clear_filter" => {
+                self.set_network_filter("");
+                cx.notify();
+            }
             "components_load_demo" => self.on_components_load_demo(&ComponentsLoadDemo, window, cx),
             "components_clear" => self.on_components_clear(&ComponentsClear, window, cx),
             "profiler_refresh" => self.on_profiler_refresh(&ProfilerRefresh, window, cx),
@@ -1849,6 +1876,33 @@ impl AtomioWindow {
         self.palette_query = Some("=".to_string());
         self.palette_selected = 0;
         cx.notify();
+    }
+
+    /// Set or clear the active network-list filter. Empty / whitespace
+    /// input clears the filter; non-empty input is stored verbatim and
+    /// matched case-insensitively against URL + method.
+    pub(crate) fn set_network_filter(&mut self, query: &str) {
+        let trimmed = query.trim();
+        self.network_filter = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        // The selected request might no longer be in the filtered view; the
+        // detail strip drops out of view in that case, which matches Chrome.
+        if let Some(id) = self.selected_request.as_deref() {
+            let still_visible = self
+                .network
+                .iter_filtered(self.network_filter.as_deref().unwrap_or(""))
+                .any(|r| r.id == id);
+            if !still_visible {
+                self.selected_request = None;
+            }
+        }
+        self.status = match &self.network_filter {
+            Some(q) => format!("network filter: {q}").into(),
+            None => "network filter cleared".into(),
+        };
     }
 
     /// Kick off inline-value evaluation for identifiers on the paused
@@ -2571,6 +2625,7 @@ fn main() {
                             inline_values: HashMap::new(),
                             network: NetworkRegistry::new(),
                             selected_request: None,
+                            network_filter: None,
                             components: ComponentTree::new(),
                             selected_node: None,
                             metrics: Vec::new(),
