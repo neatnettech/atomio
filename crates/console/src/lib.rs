@@ -235,6 +235,31 @@ impl Console {
             .filter(move |e| filter.includes(e.level))
     }
 
+    /// Filter then collapse adjacent identical entries. Two entries are
+    /// considered the same when both `level` and `message` match
+    /// exactly. Returns `(representative_entry, count)` pairs in
+    /// chronological order with `count >= 1`. The representative is
+    /// the *first* entry of the run -- its `seq` and `location` carry
+    /// forward, which is what the UI wants to render and click.
+    ///
+    /// Non-adjacent duplicates are deliberately NOT merged. A log
+    /// reappearing later belongs on its own row -- collapsing across
+    /// gaps would hide the fact that the loop body fired again after
+    /// something else ran in between.
+    pub fn coalesced_filtered(&self, filter: LevelFilter) -> Vec<(&LogEntry, usize)> {
+        let mut out: Vec<(&LogEntry, usize)> = Vec::new();
+        for e in self.iter_filtered(filter) {
+            if let Some(last) = out.last_mut() {
+                if last.0.level == e.level && last.0.message == e.message {
+                    last.1 += 1;
+                    continue;
+                }
+            }
+            out.push((e, 1));
+        }
+        out
+    }
+
     /// Count of entries that survive `filter`. Used by the pane header
     /// to render "7/123 entries" without materialising a Vec.
     pub fn count_filtered(&self, filter: LevelFilter) -> usize {
@@ -481,5 +506,89 @@ mod tests {
         // Catches an accidental change of the Default impl that would
         // silently start hiding entries from new consoles.
         assert_eq!(LevelFilter::default(), LevelFilter::All);
+    }
+
+    #[test]
+    fn coalesced_empty_console_returns_nothing() {
+        let c = Console::new();
+        assert!(c.coalesced_filtered(LevelFilter::All).is_empty());
+    }
+
+    #[test]
+    fn coalesced_singletons_pass_through_one_to_one() {
+        // All-distinct messages -- coalescing should be a no-op apart
+        // from wrapping each entry in `(entry, 1)`.
+        let mut c = Console::with_capacity(10);
+        c.push(LogLevel::Log, "a", None);
+        c.push(LogLevel::Warn, "b", None);
+        c.push(LogLevel::Error, "c", None);
+        let out = c.coalesced_filtered(LevelFilter::All);
+        assert_eq!(out.len(), 3);
+        for (_, count) in &out {
+            assert_eq!(*count, 1);
+        }
+    }
+
+    #[test]
+    fn coalesced_collapses_adjacent_identical_runs() {
+        let mut c = Console::with_capacity(10);
+        c.push(LogLevel::Log, "tick", None);
+        c.push(LogLevel::Log, "tick", None);
+        c.push(LogLevel::Log, "tick", None);
+        c.push(LogLevel::Warn, "ratelimit", None);
+        c.push(LogLevel::Warn, "ratelimit", None);
+        c.push(LogLevel::Log, "tick", None); // non-adjacent to first run
+        let out = c.coalesced_filtered(LevelFilter::All);
+        let counts: Vec<_> = out.iter().map(|(e, n)| (e.message.clone(), *n)).collect();
+        assert_eq!(
+            counts,
+            vec![
+                ("tick".to_string(), 3),
+                ("ratelimit".to_string(), 2),
+                ("tick".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesced_different_levels_with_same_message_do_not_merge() {
+        // A warning and a log with identical bodies are different
+        // signal -- don't collapse them, even when adjacent.
+        let mut c = Console::with_capacity(10);
+        c.push(LogLevel::Log, "boom", None);
+        c.push(LogLevel::Warn, "boom", None);
+        let out = c.coalesced_filtered(LevelFilter::All);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0.level, LogLevel::Log);
+        assert_eq!(out[1].0.level, LogLevel::Warn);
+    }
+
+    #[test]
+    fn coalesced_representative_is_the_first_entry_of_the_run() {
+        // seq + location of the representative should be the first
+        // entry in the run -- that's the seq/location the UI clicks.
+        let mut c = Console::with_capacity(10);
+        let first_seq = c.push(LogLevel::Log, "x", None);
+        c.push(LogLevel::Log, "x", None);
+        c.push(LogLevel::Log, "x", None);
+        let out = c.coalesced_filtered(LevelFilter::All);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0.seq, first_seq);
+        assert_eq!(out[0].1, 3);
+    }
+
+    #[test]
+    fn coalesced_honours_level_filter_before_collapsing() {
+        // Layer order matters: filter first, then coalesce. Errors
+        // separated by logs in the source buffer should collapse into
+        // a single row once the level filter removes the logs.
+        let mut c = Console::with_capacity(10);
+        c.push(LogLevel::Error, "fail", None);
+        c.push(LogLevel::Log, "intervening", None);
+        c.push(LogLevel::Error, "fail", None);
+        c.push(LogLevel::Error, "fail", None);
+        let out = c.coalesced_filtered(LevelFilter::ErrorsOnly);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, 3);
     }
 }
