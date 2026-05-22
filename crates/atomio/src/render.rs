@@ -2227,16 +2227,18 @@ impl AtomioWindow {
 
     fn render_console_body(&self, cx: &mut Context<Self>) -> gpui::Div {
         let total = self.console.len();
-        // iter_filtered is one-way; collect chronologically then take the
-        // tail so the 200-entry cap stays anchored to the newest entries.
-        let all_filtered: Vec<_> = self
+        // Coalesce adjacent identical entries first so a log inside a
+        // render loop collapses to one row with a (xN) badge instead of
+        // burning 200 slots on the same line.
+        let coalesced: Vec<(console::LogEntry, usize)> = self
             .console
-            .iter_filtered(self.console_filter)
-            .cloned()
+            .coalesced_filtered(self.console_filter)
+            .into_iter()
+            .map(|(e, n)| (e.clone(), n))
             .collect();
-        let matched = all_filtered.len();
-        let start = matched.saturating_sub(200);
-        let entries = all_filtered[start..].to_vec();
+        let matched: usize = coalesced.iter().map(|(_, n)| *n).sum();
+        let start = coalesced.len().saturating_sub(200);
+        let entries: Vec<_> = coalesced[start..].to_vec();
         let header = match self.console_filter {
             console::LevelFilter::All => format!(
                 "{total} entries · {} scripts loaded · cmd+shift+p Console: Errors Only",
@@ -2257,7 +2259,7 @@ impl AtomioWindow {
             };
             list = list.child(div().text_color(rgb(theme::TX_4)).child(msg));
         } else {
-            for (idx, entry) in entries.into_iter().enumerate() {
+            for (idx, (entry, count)) in entries.into_iter().enumerate() {
                 let tag_color = log_level_color(entry.level);
                 let location_label = entry
                     .location
@@ -2282,6 +2284,13 @@ impl AtomioWindow {
                             .text_color(rgb(theme::TX_1))
                             .child(entry.message.clone()),
                     );
+                if count > 1 {
+                    row = row.child(
+                        div()
+                            .text_color(rgb(theme::TX_4))
+                            .child(SharedString::from(format!("x{count}"))),
+                    );
+                }
                 if let Some(label) = location_label {
                     row = row.child(
                         div()
