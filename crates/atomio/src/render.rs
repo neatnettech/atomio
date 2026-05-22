@@ -213,21 +213,6 @@ pub(crate) fn status_color(status: u16) -> u32 {
 }
 
 /// Compact JSON preview for inline rendering. Caps at ~120 chars.
-pub(crate) fn json_preview(v: &serde_json::Value) -> String {
-    let s = match v {
-        serde_json::Value::Object(m) if m.is_empty() => "{}".to_string(),
-        serde_json::Value::Array(a) if a.is_empty() => "[]".to_string(),
-        _ => v.to_string(),
-    };
-    if s.len() > 120 {
-        let mut t: String = s.chars().take(117).collect();
-        t.push_str("...");
-        t
-    } else {
-        s
-    }
-}
-
 /// Format a filesystem path for display, substituting `$HOME` with
 /// `~` so the launch screen / recents rows show `~/code/foo` instead
 /// of `/Users/me/code/foo`. Falls back to the raw display string when
@@ -1864,13 +1849,13 @@ impl AtomioWindow {
                 d = d.child(
                     div()
                         .text_color(rgb(theme::TX_2))
-                        .child(json_preview(&node.props)),
+                        .child(react_tree::format_value_short(&node.props)),
                 );
                 d = d.child(div().text_color(rgb(theme::TX_3)).pt_1().child("State"));
                 d = d.child(
                     div()
                         .text_color(rgb(theme::TX_2))
-                        .child(json_preview(&node.state)),
+                        .child(react_tree::format_value_short(&node.state)),
                 );
                 d
             })
