@@ -276,6 +276,11 @@ struct AtomioWindow {
     components: ComponentTree,
     /// Selected node in the components pane.
     selected_node: Option<NodeId>,
+    /// Active component-tree filter. `None` means show every node;
+    /// `Some(query)` runs `ComponentTree::flatten_filtered(query)` over
+    /// the tree and surfaces a chip in the pane header. Ancestors of
+    /// matching nodes plus the matching subtree are kept for context.
+    components_filter: Option<String>,
     /// Most recent `Performance.getMetrics` snapshot.
     metrics: Vec<(String, f64)>,
     /// Filesystem path of the last decoded screenshot. The bytes live on
@@ -389,6 +394,8 @@ fn build_command_registry() -> CommandRegistry {
     reg.register("Network: Clear Filter", "network_clear_filter");
     reg.register("Components: Load Demo Tree", "components_load_demo");
     reg.register("Components: Clear", "components_clear");
+    reg.register("Components: Filter", "components_filter_open");
+    reg.register("Components: Clear Filter", "components_clear_filter");
     reg.register("Profiler: Refresh Metrics", "profiler_refresh");
     reg.register("Simulator: Capture Screenshot", "simulator_capture");
     reg
@@ -1092,6 +1099,7 @@ impl AtomioWindow {
         //   `?expr` -- set conditional breakpoint at cursor line
         //   `!expr` -- set logpoint at cursor line (logs `expr`, never halts)
         //   `/text` -- filter the network list by URL / method substring
+        //   `@text` -- filter the components tree by component name
         if let Some(rest) = query.strip_prefix('=') {
             let expr = rest.trim();
             if !expr.is_empty() {
@@ -1103,6 +1111,12 @@ impl AtomioWindow {
         }
         if let Some(rest) = query.strip_prefix('/') {
             self.set_network_filter(rest.trim());
+            self.palette_selected = 0;
+            cx.notify();
+            return;
+        }
+        if let Some(rest) = query.strip_prefix('@') {
+            self.set_components_filter(rest.trim());
             self.palette_selected = 0;
             cx.notify();
             return;
@@ -1182,6 +1196,20 @@ impl AtomioWindow {
             }
             "components_load_demo" => self.on_components_load_demo(&ComponentsLoadDemo, window, cx),
             "components_clear" => self.on_components_clear(&ComponentsClear, window, cx),
+            "components_filter_open" => {
+                let seed = self
+                    .components_filter
+                    .as_deref()
+                    .map(|q| format!("@{q}"))
+                    .unwrap_or_else(|| "@".to_string());
+                self.palette_query = Some(seed);
+                self.palette_selected = 0;
+                cx.notify();
+            }
+            "components_clear_filter" => {
+                self.set_components_filter("");
+                cx.notify();
+            }
             "profiler_refresh" => self.on_profiler_refresh(&ProfilerRefresh, window, cx),
             "simulator_capture" => self.on_simulator_capture(&SimulatorCapture, window, cx),
             "show_terminal" => self.on_show_terminal(&ShowTerminal, window, cx),
@@ -1876,6 +1904,34 @@ impl AtomioWindow {
         self.palette_query = Some("=".to_string());
         self.palette_selected = 0;
         cx.notify();
+    }
+
+    /// Set or clear the active component-tree filter. Empty / whitespace
+    /// clears; non-empty is matched case-insensitively against each
+    /// node's `name`. Drops the current node selection if it's no
+    /// longer visible.
+    pub(crate) fn set_components_filter(&mut self, query: &str) {
+        let trimmed = query.trim();
+        self.components_filter = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        if let Some(id) = self.selected_node.clone() {
+            let visible_ids: std::collections::HashSet<String> = self
+                .components
+                .flatten_filtered(self.components_filter.as_deref().unwrap_or(""))
+                .into_iter()
+                .map(|(i, _)| i)
+                .collect();
+            if !visible_ids.contains(&id) {
+                self.selected_node = None;
+            }
+        }
+        self.status = match &self.components_filter {
+            Some(q) => format!("components filter: {q}").into(),
+            None => "components filter cleared".into(),
+        };
     }
 
     /// Set or clear the active network-list filter. Empty / whitespace
@@ -2628,6 +2684,7 @@ fn main() {
                             network_filter: None,
                             components: ComponentTree::new(),
                             selected_node: None,
+                            components_filter: None,
                             metrics: Vec::new(),
                             screenshot_path: None,
                             screenshot_count: 0,

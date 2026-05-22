@@ -181,6 +181,85 @@ impl ComponentTree {
         out
     }
 
+    /// Filtered depth-first list. Empty / whitespace `query` returns the
+    /// full tree. A non-empty query is matched case-insensitively against
+    /// each node's `name`. For every matching node, the node itself, all
+    /// of its ancestors, and its entire subtree stay visible -- ancestors
+    /// for context, subtree because filtering by a parent is also a
+    /// reasonable "drill into this group" intent.
+    pub fn flatten_filtered(&self, query: &str) -> Vec<(NodeId, u32)> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.flatten();
+        }
+        let needle = trimmed.to_lowercase();
+        let mut visible: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+        for (id, node) in &self.nodes {
+            if !node.name.to_lowercase().contains(&needle) {
+                continue;
+            }
+            // Ancestors -- climb until we hit a node we've already
+            // recorded (cycle guard for malformed trees + early exit
+            // when another match already populated this chain).
+            let mut cur = node.parent.clone();
+            while let Some(p) = cur {
+                if !visible.insert(p.clone()) {
+                    break;
+                }
+                cur = self.nodes.get(&p).and_then(|n| n.parent.clone());
+            }
+            // Self + entire subtree.
+            let mut stack = vec![id.clone()];
+            while let Some(cur) = stack.pop() {
+                if !visible.insert(cur.clone()) {
+                    continue;
+                }
+                if let Some(n) = self.nodes.get(&cur) {
+                    stack.extend(n.children.iter().cloned());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for r in &self.roots {
+            self.walk_filtered(r, 0, &visible, &mut out);
+        }
+        out
+    }
+
+    /// Number of nodes whose name matches `query`. Distinct from
+    /// `flatten_filtered(...).len()` -- that includes ancestor rows kept
+    /// for context. This counts only direct matches, which is what the
+    /// pane header chip should display ("7 of 123 components").
+    pub fn count_filtered(&self, query: &str) -> usize {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.len();
+        }
+        let needle = trimmed.to_lowercase();
+        self.nodes
+            .values()
+            .filter(|c| c.name.to_lowercase().contains(&needle))
+            .count()
+    }
+
+    fn walk_filtered(
+        &self,
+        id: &str,
+        depth: u32,
+        visible: &std::collections::HashSet<NodeId>,
+        out: &mut Vec<(NodeId, u32)>,
+    ) {
+        if !visible.contains(id) {
+            return;
+        }
+        if let Some(node) = self.nodes.get(id) {
+            out.push((node.id.clone(), depth));
+            for c in &node.children {
+                self.walk_filtered(c, depth + 1, visible, out);
+            }
+        }
+    }
+
     fn walk(&self, id: &str, depth: u32, out: &mut Vec<(NodeId, u32)>) {
         if let Some(node) = self.nodes.get(id) {
             out.push((node.id.clone(), depth));
@@ -307,6 +386,91 @@ mod tests {
         assert_eq!(ids, vec!["1", "a", "a1", "b"]);
         let depths: Vec<_> = flat.iter().map(|(_, d)| *d).collect();
         assert_eq!(depths, vec![0, 1, 2, 1]);
+    }
+
+    fn sample_tree() -> ComponentTree {
+        // App
+        //   Screen
+        //     Header
+        //     CheckoutButton
+        //   Footer
+        //     Button
+        let mut t = ComponentTree::new();
+        t.mount(Component::leaf("1", "App"), None);
+        t.mount(Component::leaf("2", "Screen"), Some("1".into()));
+        t.mount(Component::leaf("3", "Header"), Some("2".into()));
+        t.mount(Component::leaf("4", "CheckoutButton"), Some("2".into()));
+        t.mount(Component::leaf("5", "Footer"), Some("1".into()));
+        t.mount(Component::leaf("6", "Button"), Some("5".into()));
+        t
+    }
+
+    #[test]
+    fn flatten_filtered_empty_query_returns_full_tree() {
+        let t = sample_tree();
+        assert_eq!(t.flatten_filtered("").len(), t.flatten().len());
+        assert_eq!(t.flatten_filtered("   ").len(), t.flatten().len());
+    }
+
+    #[test]
+    fn flatten_filtered_keeps_ancestors_of_matches() {
+        let t = sample_tree();
+        // "button" matches CheckoutButton (id 4) AND Button (id 6).
+        // Each match drags its ancestor chain along.
+        let rows = t.flatten_filtered("button");
+        let ids: Vec<_> = rows.iter().map(|(i, _)| i.clone()).collect();
+        assert_eq!(ids, vec!["1", "2", "4", "5", "6"]);
+        // Depths come from the original tree, not the filtered position.
+        let depths: Vec<_> = rows.iter().map(|(_, d)| *d).collect();
+        assert_eq!(depths, vec![0, 1, 2, 1, 2]);
+    }
+
+    #[test]
+    fn flatten_filtered_case_insensitive() {
+        let t = sample_tree();
+        // Casing of query and name shouldn't matter.
+        let ids: Vec<_> = t
+            .flatten_filtered("CHECKOUT")
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ids, vec!["1", "2", "4"]);
+        let ids: Vec<_> = t
+            .flatten_filtered("screen")
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ids, vec!["1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn flatten_filtered_no_match_returns_empty() {
+        let t = sample_tree();
+        assert!(t.flatten_filtered("ghosts").is_empty());
+    }
+
+    #[test]
+    fn count_filtered_counts_only_direct_matches() {
+        let t = sample_tree();
+        // "button" matches CheckoutButton + Button = 2; ancestors don't
+        // contribute to the count even though they show up in the rows.
+        assert_eq!(t.count_filtered("button"), 2);
+        // Empty query falls back to total node count.
+        assert_eq!(t.count_filtered(""), t.len());
+    }
+
+    #[test]
+    fn flatten_filtered_matching_root_keeps_subtree() {
+        // When a parent matches, its entire subtree stays visible --
+        // filtering by a parent is "drill into this group" rather than
+        // "isolate just this node".
+        let t = sample_tree();
+        let ids: Vec<_> = t
+            .flatten_filtered("App")
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ids, vec!["1", "2", "3", "4", "5", "6"]);
     }
 
     #[test]

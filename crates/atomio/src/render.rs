@@ -1744,15 +1744,36 @@ impl AtomioWindow {
                 .child("(empty — palette: Components: Load Demo Tree)");
         }
 
+        let total = self.components.len();
+        let filter = self.components_filter.as_deref().unwrap_or("");
+        let header_text = match &self.components_filter {
+            Some(q) => {
+                let matched = self.components.count_filtered(q);
+                format!(
+                    "{matched}/{total} components · filter: {q} · cmd+shift+p Components: Clear Filter"
+                )
+            }
+            None => format!("{total} components · cmd+shift+p Components: Filter"),
+        };
         let header = div()
             .px_3()
             .py_1()
             .text_xs()
             .text_color(rgb(theme::TX_3))
-            .child(format!("{} components", self.components.len()));
+            .child(header_text);
 
         let mut list = div().flex().flex_col();
-        let flat = self.components.flatten();
+        let flat = self.components.flatten_filtered(filter);
+        if flat.is_empty() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(rgb(theme::TX_4))
+                    .child("(no components match the filter — Components: Clear Filter to reset)"),
+            );
+        }
         for (id, depth) in flat {
             let Some(node) = self.components.get(&id) else {
                 continue;
