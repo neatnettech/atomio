@@ -1505,7 +1505,8 @@ impl AtomioWindow {
         let detail = if let Some(id) = self.selected_request.as_deref() {
             self.network
                 .get(id)
-                .map(|req| self.render_network_detail(req))
+                .cloned()
+                .map(|req| self.render_network_detail(&req, cx))
         } else {
             None
         };
@@ -1518,7 +1519,11 @@ impl AtomioWindow {
     }
 
     /// Detail strip for the selected request.
-    fn render_network_detail(&self, req: &network::NetworkRequest) -> gpui::Div {
+    fn render_network_detail(
+        &self,
+        req: &network::NetworkRequest,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         use network::WsDirection;
 
         let mut detail = div()
@@ -1532,6 +1537,34 @@ impl AtomioWindow {
             .text_color(rgb(theme::TX_2))
             .child(div().text_color(rgb(theme::TX_3)).pb_1().child("Request"))
             .child(div().text_color(rgb(theme::TX_2)).child(req.url.clone()));
+        if let Some(initiator) = &req.initiator {
+            let label = if initiator.function_name.is_empty() {
+                format!(
+                    "Initiator: {}:{}",
+                    url_basename(&initiator.url),
+                    initiator.line + 1
+                )
+            } else {
+                format!(
+                    "Initiator: {} ({}:{})",
+                    initiator.function_name,
+                    url_basename(&initiator.url),
+                    initiator.line + 1
+                )
+            };
+            let url = initiator.url.clone();
+            let line = initiator.line;
+            detail = detail.child(
+                div()
+                    .id(SharedString::from(format!("net-init-{}", req.id)))
+                    .text_color(rgb(theme::TX_3))
+                    .pt_1()
+                    .child(SharedString::from(label))
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.open_source_at(url.clone(), line, cx);
+                    })),
+            );
+        }
         if !req.req_headers.is_empty() {
             for (k, v) in req.req_headers.iter().take(8) {
                 detail = detail.child(
