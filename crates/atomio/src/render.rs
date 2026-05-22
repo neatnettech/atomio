@@ -1382,17 +1382,25 @@ impl AtomioWindow {
 
         let total = self.network.len();
         let total_size = network::format_bytes(self.network.total_bytes());
+        let filter = self.network_filter.as_deref().unwrap_or("");
+        let header_text = match &self.network_filter {
+            Some(q) => {
+                let matched = self.network.count_filtered(q);
+                format!(
+                    "{matched}/{total} requests · {total_size} · filter: {q} · cmd+shift+p Network: Clear Filter"
+                )
+            }
+            None => format!("{total} requests · {total_size} · cmd+shift+p Network: Filter"),
+        };
         let header = div()
             .px_3()
             .py_1()
             .text_xs()
             .text_color(rgb(theme::TX_3))
-            .child(format!(
-                "{total} requests · {total_size} · cmd+shift+p Network: Clear"
-            ));
+            .child(header_text);
 
         let mut list = div().flex().flex_col();
-        let all: Vec<_> = self.network.iter().cloned().collect();
+        let all: Vec<_> = self.network.iter_filtered(filter).cloned().collect();
         let last: Vec<_> = all
             .into_iter()
             .rev()
@@ -1402,13 +1410,18 @@ impl AtomioWindow {
             .rev()
             .collect();
         if last.is_empty() {
+            let msg = if self.network_filter.is_some() {
+                "(no requests match the filter — Network: Clear Filter to reset)"
+            } else {
+                "(no traffic — fetch / xhr from the running app shows here)"
+            };
             list = list.child(
                 div()
                     .px_3()
                     .py_2()
                     .text_xs()
                     .text_color(rgb(theme::TX_4))
-                    .child("(no traffic — fetch / xhr from the running app shows here)"),
+                    .child(msg),
             );
         } else {
             for req in last {
