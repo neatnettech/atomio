@@ -273,10 +273,28 @@ impl RemoteValue {
                 other => other.to_string(),
             };
         }
+        let class_name = value.get("className").and_then(|v| v.as_str());
+        let preview = value.get("preview");
+        // React Native frameworks expose a handful of wrapper classes whose
+        // most useful field is `_value`. Surface that instead of just the
+        // class name when the preview carries it.
+        if let (Some(cn), Some(p)) = (class_name, preview) {
+            if let Some(s) = format_rn_class_instance(cn, p) {
+                return s;
+            }
+        }
         // Map/Set previews carry the first few entries; surface them so the
         // pill reads `Map(2) {"a" => 1, "b" => 2}` instead of just `Map(2)`.
-        if let Some(preview) = value.get("preview") {
-            if let Some(s) = format_preview(preview) {
+        if let Some(p) = preview {
+            if let Some(s) = format_collection_preview(p) {
+                return s;
+            }
+        }
+        // Generic object / array previews: render properties or elements
+        // inline so a plain object reads `{name: "Pete", age: 31}` instead
+        // of the bare `Object` description.
+        if let Some(p) = preview {
+            if let Some(s) = format_object_preview(class_name, p) {
                 return s;
             }
         }
@@ -324,7 +342,11 @@ fn format_description(d: &str) -> String {
     truncate_chars(first, MAX_INLINE_LEN)
 }
 
-fn format_preview(preview: &Value) -> Option<String> {
+/// Maximum number of preview entries / properties / array elements to
+/// include before truncating with `, ...`.
+const PREVIEW_ITEM_LIMIT: usize = 3;
+
+fn format_collection_preview(preview: &Value) -> Option<String> {
     let subtype = preview.get("subtype").and_then(|v| v.as_str())?;
     let entries = preview.get("entries").and_then(|v| v.as_array())?;
     let desc = preview
@@ -339,21 +361,21 @@ fn format_preview(preview: &Value) -> Option<String> {
         return Some(desc.to_string());
     }
     let mut items: Vec<String> = Vec::new();
-    for entry in entries.iter().take(3) {
+    for entry in entries.iter().take(PREVIEW_ITEM_LIMIT) {
         match subtype {
             "map" => {
-                let k = entry.get("key").map(preview_entry_short)?;
-                let v = entry.get("value").map(preview_entry_short)?;
+                let k = entry.get("key").map(preview_property_short)?;
+                let v = entry.get("value").map(preview_property_short)?;
                 items.push(format!("{k} => {v}"));
             }
             "set" => {
-                let v = entry.get("value").map(preview_entry_short)?;
+                let v = entry.get("value").map(preview_property_short)?;
                 items.push(v);
             }
             _ => return None,
         }
     }
-    let body = if entries.len() > 3 {
+    let body = if entries.len() > PREVIEW_ITEM_LIMIT {
         format!("{}, ...", items.join(", "))
     } else {
         items.join(", ")
@@ -361,7 +383,84 @@ fn format_preview(preview: &Value) -> Option<String> {
     Some(format!("{desc} {{{body}}}"))
 }
 
-fn preview_entry_short(v: &Value) -> String {
+/// React Native ships a handful of wrapper classes whose interesting field
+/// is `_value`. Detect them by `className` and surface the inner value
+/// rather than the bare class name.
+fn format_rn_class_instance(class_name: &str, preview: &Value) -> Option<String> {
+    let label = rn_class_label(class_name)?;
+    let inner = preview
+        .get("properties")
+        .and_then(|v| v.as_array())?
+        .iter()
+        .find(|p| p.get("name").and_then(|v| v.as_str()) == Some("_value"))
+        .map(preview_property_short)?;
+    Some(format!("{label}({inner})"))
+}
+
+fn rn_class_label(class_name: &str) -> Option<&'static str> {
+    match class_name {
+        // `new Animated.Value(0)` -- the bridge exposes it as AnimatedValue;
+        // the Reanimated SharedValue and DerivedValue classes follow the
+        // same `_value` convention.
+        "AnimatedValue" => Some("Animated"),
+        "AnimatedValueXY" => Some("AnimatedXY"),
+        "SharedValue" => Some("SharedValue"),
+        "DerivedValue" => Some("DerivedValue"),
+        _ => None,
+    }
+}
+
+fn format_object_preview(class_name: Option<&str>, preview: &Value) -> Option<String> {
+    let subtype = preview.get("subtype").and_then(|v| v.as_str());
+    let properties = preview.get("properties").and_then(|v| v.as_array())?;
+    if properties.is_empty() {
+        return None;
+    }
+    let overflow = preview
+        .get("overflow")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let truncated = properties.len() > PREVIEW_ITEM_LIMIT;
+    let take = properties.iter().take(PREVIEW_ITEM_LIMIT);
+
+    // Arrays get bracket notation with positional elements only.
+    if subtype == Some("array") {
+        let items: Vec<String> = take.map(preview_property_short).collect();
+        let body = if truncated || overflow {
+            format!("{}, ...", items.join(", "))
+        } else {
+            items.join(", ")
+        };
+        let desc = preview
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Array");
+        return Some(format_description(&format!("{desc} [{body}]")));
+    }
+
+    let items: Vec<String> = take
+        .map(|p| {
+            let name = p
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_string();
+            format!("{name}: {}", preview_property_short(p))
+        })
+        .collect();
+    let body = if truncated || overflow {
+        format!("{}, ...", items.join(", "))
+    } else {
+        items.join(", ")
+    };
+    let prefix = class_name
+        .filter(|c| *c != "Object")
+        .map(|c| format!("{c} "))
+        .unwrap_or_default();
+    Some(format_description(&format!("{prefix}{{{body}}}")))
+}
+
+fn preview_property_short(v: &Value) -> String {
     let t = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
     if let Some(raw) = v.get("value").and_then(|x| x.as_str()) {
         return if t == "string" {
@@ -737,6 +836,189 @@ mod tests {
         });
         let r = RemoteValue::from_cdp(&v);
         assert_eq!(r.display, "Map(0)");
+    }
+
+    #[test]
+    fn remote_value_animated_value_pulls_inner() {
+        let v = serde_json::json!({
+            "type": "object",
+            "className": "AnimatedValue",
+            "objectId": "obj-anim",
+            "description": "AnimatedValue",
+            "preview": {
+                "description": "AnimatedValue",
+                "properties": [
+                    {"name": "_value", "type": "number", "value": "0"},
+                    {"name": "_offset", "type": "number", "value": "0"},
+                    {"name": "_listeners", "type": "object", "value": "Object"}
+                ]
+            }
+        });
+        let r = RemoteValue::from_cdp(&v);
+        assert_eq!(r.display, "Animated(0)");
+    }
+
+    #[test]
+    fn remote_value_shared_value_pulls_inner() {
+        let v = serde_json::json!({
+            "type": "object",
+            "className": "SharedValue",
+            "objectId": "obj-sv",
+            "description": "SharedValue",
+            "preview": {
+                "properties": [
+                    {"name": "_value", "type": "number", "value": "0.5"}
+                ]
+            }
+        });
+        let r = RemoteValue::from_cdp(&v);
+        assert_eq!(r.display, "SharedValue(0.5)");
+    }
+
+    #[test]
+    fn remote_value_class_instance_without_value_falls_back() {
+        // SharedValue missing the `_value` property should fall back to the
+        // generic object-preview path -- never panic, never return None.
+        let v = serde_json::json!({
+            "type": "object",
+            "className": "SharedValue",
+            "objectId": "obj-sv-broken",
+            "description": "SharedValue",
+            "preview": {
+                "properties": [
+                    {"name": "modify", "type": "function", "value": "function"}
+                ]
+            }
+        });
+        let r = RemoteValue::from_cdp(&v);
+        assert_eq!(r.display, "SharedValue {modify: function}");
+    }
+
+    #[test]
+    fn remote_value_plain_object_preview_renders_properties() {
+        let v = serde_json::json!({
+            "type": "object",
+            "objectId": "obj-user",
+            "description": "Object",
+            "preview": {
+                "description": "Object",
+                "properties": [
+                    {"name": "name", "type": "string", "value": "Pete"},
+                    {"name": "age",  "type": "number", "value": "31"}
+                ]
+            }
+        });
+        let r = RemoteValue::from_cdp(&v);
+        assert_eq!(r.display, "{name: \"Pete\", age: 31}");
+    }
+
+    #[test]
+    fn remote_value_object_preview_overflow_appends_ellipsis() {
+        // CDP signals truncation either by `overflow: true` or by sending
+        // more than PREVIEW_ITEM_LIMIT properties; verify both work.
+        let v_overflow = serde_json::json!({
+            "type": "object",
+            "objectId": "obj-1",
+            "preview": {
+                "overflow": true,
+                "properties": [
+                    {"name": "a", "type": "number", "value": "1"}
+                ]
+            }
+        });
+        let r1 = RemoteValue::from_cdp(&v_overflow);
+        assert_eq!(r1.display, "{a: 1, ...}");
+
+        let v_long = serde_json::json!({
+            "type": "object",
+            "objectId": "obj-2",
+            "preview": {
+                "properties": [
+                    {"name": "a", "type": "number", "value": "1"},
+                    {"name": "b", "type": "number", "value": "2"},
+                    {"name": "c", "type": "number", "value": "3"},
+                    {"name": "d", "type": "number", "value": "4"}
+                ]
+            }
+        });
+        let r2 = RemoteValue::from_cdp(&v_long);
+        assert_eq!(r2.display, "{a: 1, b: 2, c: 3, ...}");
+    }
+
+    #[test]
+    fn remote_value_class_instance_keeps_class_prefix() {
+        // Non-special-case class instance: prefix the brace with the class
+        // name so `User {name: "Pete"}` reads better than `{name: "Pete"}`.
+        let v = serde_json::json!({
+            "type": "object",
+            "className": "User",
+            "objectId": "obj-user",
+            "description": "User",
+            "preview": {
+                "properties": [
+                    {"name": "name", "type": "string", "value": "Pete"}
+                ]
+            }
+        });
+        let r = RemoteValue::from_cdp(&v);
+        assert_eq!(r.display, "User {name: \"Pete\"}");
+    }
+
+    #[test]
+    fn remote_value_array_preview_renders_elements() {
+        let v = serde_json::json!({
+            "type": "object",
+            "subtype": "array",
+            "objectId": "obj-arr",
+            "description": "Array(3)",
+            "preview": {
+                "subtype": "array",
+                "description": "Array(3)",
+                "properties": [
+                    {"name": "0", "type": "number", "value": "1"},
+                    {"name": "1", "type": "number", "value": "2"},
+                    {"name": "2", "type": "number", "value": "3"}
+                ]
+            }
+        });
+        let r = RemoteValue::from_cdp(&v);
+        assert_eq!(r.display, "Array(3) [1, 2, 3]");
+    }
+
+    #[test]
+    fn remote_value_array_preview_overflow() {
+        let v = serde_json::json!({
+            "type": "object",
+            "subtype": "array",
+            "objectId": "obj-arr-big",
+            "preview": {
+                "subtype": "array",
+                "description": "Array(10)",
+                "overflow": true,
+                "properties": [
+                    {"name": "0", "type": "string", "value": "a"},
+                    {"name": "1", "type": "string", "value": "b"},
+                    {"name": "2", "type": "string", "value": "c"}
+                ]
+            }
+        });
+        let r = RemoteValue::from_cdp(&v);
+        assert_eq!(r.display, "Array(10) [\"a\", \"b\", \"c\", ...]");
+    }
+
+    #[test]
+    fn remote_value_empty_preview_falls_back() {
+        // No properties, no entries -- description fallback should kick in.
+        let v = serde_json::json!({
+            "type": "object",
+            "objectId": "obj-empty",
+            "description": "Object",
+            "preview": {
+                "properties": []
+            }
+        });
+        let r = RemoteValue::from_cdp(&v);
+        assert_eq!(r.display, "Object");
     }
 
     #[test]
