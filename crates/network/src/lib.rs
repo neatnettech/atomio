@@ -339,7 +339,8 @@ impl NetworkRegistry {
     }
 
     /// Number of requests matching `query`. Cheaper to call than collecting
-    /// from [`iter_filtered`] when only the count is needed (header chip).
+    /// from [`Self::iter_filtered`] when only the count is needed (header
+    /// chip).
     pub fn count_filtered(&self, query: &str) -> usize {
         self.iter_filtered(query).count()
     }

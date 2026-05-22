@@ -770,10 +770,10 @@ impl AtomioWindow {
 
     /// Snapshot the filesystem mtime of `path` into
     /// `last_loaded_mtime`. Used as the baseline that
-    /// [`check_for_external_buffer_edit`] compares against on each
-    /// workspace tick. Failing to read mtime is silent -- the worst
-    /// case is one missed auto-reload, which the user can always
-    /// fix with the revert command.
+    /// [`Self::check_for_external_buffer_edit`] compares against on
+    /// each workspace tick. Failing to read mtime is silent -- the
+    /// worst case is one missed auto-reload, which the user can
+    /// always fix with the revert command.
     fn record_loaded_mtime(&mut self, path: &Path) {
         self.last_loaded_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     }
