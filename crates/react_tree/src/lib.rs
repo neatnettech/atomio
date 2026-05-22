@@ -22,6 +22,106 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// Maximum characters of preview text the component-detail panel
+/// renders before appending `...`. Sized so a one-line preview fits
+/// the typical 600-700px dock width at the pane's text size.
+const MAX_PREVIEW_LEN: usize = 120;
+
+/// Format a `Value` (props / state) as a single-line preview for the
+/// component-detail panel. Keeps top-level keys / elements visible
+/// (truncated to the first three plus `...`), collapses nested objects
+/// to `{...}` and nested arrays to `[N]`. Returns `"{}"` / `"[]"` for
+/// empty containers.
+///
+/// Pure formatting. Not used internally by the model, but lives here
+/// rather than in the UI crate because the rules are about React
+/// component data shape, not gpui rendering.
+pub fn format_value_short(value: &Value) -> String {
+    let s = render_top(value);
+    if s.chars().count() <= MAX_PREVIEW_LEN {
+        s
+    } else {
+        let head: String = s.chars().take(MAX_PREVIEW_LEN).collect();
+        format!("{head}...")
+    }
+}
+
+fn render_top(v: &Value) -> String {
+    match v {
+        Value::String(s) => render_string(s),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".into(),
+        Value::Array(a) => render_array(a),
+        Value::Object(o) => render_object_top(o),
+    }
+}
+
+fn render_object_top(o: &serde_json::Map<String, Value>) -> String {
+    if o.is_empty() {
+        return "{}".into();
+    }
+    let mut items: Vec<String> = o
+        .iter()
+        .take(3)
+        .map(|(k, v)| format!("{k}: {}", render_short(v)))
+        .collect();
+    if o.len() > 3 {
+        items.push("...".into());
+    }
+    format!("{{{}}}", items.join(", "))
+}
+
+fn render_array(a: &[Value]) -> String {
+    if a.is_empty() {
+        return "[]".into();
+    }
+    let mut items: Vec<String> = a.iter().take(3).map(render_short).collect();
+    if a.len() > 3 {
+        items.push("...".into());
+    }
+    format!("[{}]", items.join(", "))
+}
+
+/// Render `v` as a one-token summary. Used for *nested* values inside
+/// an object or array preview so we don't recurse arbitrarily.
+fn render_short(v: &Value) -> String {
+    match v {
+        Value::String(s) => render_string(s),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".into(),
+        Value::Array(a) => {
+            if a.is_empty() {
+                "[]".into()
+            } else {
+                format!("[{}]", a.len())
+            }
+        }
+        Value::Object(o) => {
+            if o.is_empty() {
+                "{}".into()
+            } else {
+                "{...}".into()
+            }
+        }
+    }
+}
+
+fn render_string(s: &str) -> String {
+    // Flatten newlines / tabs so the single-line preview stays single
+    // line. We don't truncate here -- the top-level cap handles that
+    // and gives a more useful "..." position for long flat strings.
+    let flattened: String = s
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            c => c,
+        })
+        .collect();
+    format!("\"{flattened}\"")
+}
+
 /// Opaque node identifier. Allocated by the protocol decoder; the model
 /// just stores them. Strings rather than ints because React DevTools uses
 /// stringy ids and Hermes' fusebox bridge mirrors that.
@@ -471,6 +571,86 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         assert_eq!(ids, vec!["1", "2", "3", "4", "5", "6"]);
+    }
+
+    #[test]
+    fn format_value_short_primitives() {
+        assert_eq!(format_value_short(&serde_json::json!("hi")), "\"hi\"");
+        assert_eq!(format_value_short(&serde_json::json!(42)), "42");
+        assert_eq!(format_value_short(&serde_json::json!(3.5)), "3.5");
+        assert_eq!(format_value_short(&serde_json::json!(true)), "true");
+        assert_eq!(format_value_short(&serde_json::json!(null)), "null");
+    }
+
+    #[test]
+    fn format_value_short_empty_containers() {
+        assert_eq!(format_value_short(&serde_json::json!({})), "{}");
+        assert_eq!(format_value_short(&serde_json::json!([])), "[]");
+    }
+
+    #[test]
+    fn format_value_short_top_object_keeps_keys() {
+        // serde_json::Map defaults to BTreeMap -- keys come out
+        // alphabetical, which is also what Chrome DevTools shows.
+        let v = serde_json::json!({"title": "Hello", "count": 3, "enabled": true});
+        assert_eq!(
+            format_value_short(&v),
+            "{count: 3, enabled: true, title: \"Hello\"}"
+        );
+    }
+
+    #[test]
+    fn format_value_short_top_array_keeps_elements() {
+        let v = serde_json::json!([1, 2, 3]);
+        assert_eq!(format_value_short(&v), "[1, 2, 3]");
+    }
+
+    #[test]
+    fn format_value_short_object_with_overflow_keys() {
+        let v = serde_json::json!({"a": 1, "b": 2, "c": 3, "d": 4});
+        // serde_json::Map preserves insertion order so first three are
+        // a/b/c. The fourth is replaced by "...".
+        assert_eq!(format_value_short(&v), "{a: 1, b: 2, c: 3, ...}");
+    }
+
+    #[test]
+    fn format_value_short_array_with_overflow_elements() {
+        let v = serde_json::json!([10, 20, 30, 40, 50]);
+        assert_eq!(format_value_short(&v), "[10, 20, 30, ...]");
+    }
+
+    #[test]
+    fn format_value_short_collapses_nested_objects() {
+        // Nested objects render as `{...}` (non-empty) or `{}` (empty)
+        // to keep the preview a single readable line. Top-level keys
+        // come out alphabetical (BTreeMap-backed serde_json::Map).
+        let v = serde_json::json!({"style": {"flex": 1}, "blank": {}, "title": "x"});
+        assert_eq!(
+            format_value_short(&v),
+            "{blank: {}, style: {...}, title: \"x\"}"
+        );
+    }
+
+    #[test]
+    fn format_value_short_collapses_nested_arrays_with_length() {
+        let v = serde_json::json!({"items": [1, 2, 3, 4], "blank": [], "tags": ["a"]});
+        assert_eq!(format_value_short(&v), "{blank: [], items: [4], tags: [1]}");
+    }
+
+    #[test]
+    fn format_value_short_flattens_multiline_strings() {
+        let v = serde_json::json!({"msg": "line1\nline2\tend"});
+        assert_eq!(format_value_short(&v), "{msg: \"line1 line2 end\"}");
+    }
+
+    #[test]
+    fn format_value_short_truncates_long_output() {
+        let big_string = "x".repeat(300);
+        let v = serde_json::json!({"big": big_string});
+        let out = format_value_short(&v);
+        assert!(out.ends_with("..."));
+        // Cap is 120 chars plus the "..." marker.
+        assert_eq!(out.chars().count(), 120 + 3);
     }
 
     #[test]
