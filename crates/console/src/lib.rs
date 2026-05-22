@@ -56,6 +56,43 @@ impl LogLevel {
     }
 }
 
+/// Severity filter for the console pane. Each variant defines which log
+/// levels pass through [`Console::iter_filtered`]. Three presets cover the
+/// real-world debugging modes -- richer fine-grained toggling can land
+/// later if it turns out to be needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LevelFilter {
+    /// Default. Every entry shows.
+    #[default]
+    All,
+    /// Only `Error` and `Warn` -- "show me what's broken".
+    ErrorsAndWarnings,
+    /// Only `Error` -- the strictest preset.
+    ErrorsOnly,
+}
+
+impl LevelFilter {
+    /// True when an entry with `level` should be visible.
+    pub fn includes(self, level: LogLevel) -> bool {
+        match self {
+            LevelFilter::All => true,
+            LevelFilter::ErrorsAndWarnings => {
+                matches!(level, LogLevel::Error | LogLevel::Warn)
+            }
+            LevelFilter::ErrorsOnly => matches!(level, LogLevel::Error),
+        }
+    }
+
+    /// Short label for the pane header chip.
+    pub fn label(self) -> &'static str {
+        match self {
+            LevelFilter::All => "all",
+            LevelFilter::ErrorsAndWarnings => "errors+warnings",
+            LevelFilter::ErrorsOnly => "errors",
+        }
+    }
+}
+
 /// Optional source location attached to a log entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceLocation {
@@ -186,6 +223,22 @@ impl Console {
     /// Borrow the entries currently in the buffer, oldest first.
     pub fn entries(&self) -> &[LogEntry] {
         &self.entries
+    }
+
+    /// Iterate over the entries that survive `filter`, oldest first.
+    /// Borrows live with the [`Console`], so the caller can render
+    /// without cloning. Use [`Console::entries`] when no filter is
+    /// active to avoid the indirection.
+    pub fn iter_filtered(&self, filter: LevelFilter) -> impl Iterator<Item = &LogEntry> + '_ {
+        self.entries
+            .iter()
+            .filter(move |e| filter.includes(e.level))
+    }
+
+    /// Count of entries that survive `filter`. Used by the pane header
+    /// to render "7/123 entries" without materialising a Vec.
+    pub fn count_filtered(&self, filter: LevelFilter) -> usize {
+        self.iter_filtered(filter).count()
     }
 
     /// Number of entries currently held.
@@ -338,5 +391,95 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), tags.len());
+    }
+
+    fn seeded_console() -> Console {
+        let mut c = Console::with_capacity(100);
+        c.push(LogLevel::Log, "l1", None);
+        c.push(LogLevel::Info, "i1", None);
+        c.push(LogLevel::Warn, "w1", None);
+        c.push(LogLevel::Error, "e1", None);
+        c.push(LogLevel::Debug, "d1", None);
+        c.push(LogLevel::Trace, "t1", None);
+        c
+    }
+
+    #[test]
+    fn level_filter_all_includes_every_level() {
+        for l in [
+            LogLevel::Log,
+            LogLevel::Info,
+            LogLevel::Warn,
+            LogLevel::Error,
+            LogLevel::Debug,
+            LogLevel::Trace,
+        ] {
+            assert!(LevelFilter::All.includes(l));
+        }
+    }
+
+    #[test]
+    fn level_filter_errors_only_includes_just_error() {
+        assert!(LevelFilter::ErrorsOnly.includes(LogLevel::Error));
+        for l in [
+            LogLevel::Log,
+            LogLevel::Info,
+            LogLevel::Warn,
+            LogLevel::Debug,
+            LogLevel::Trace,
+        ] {
+            assert!(!LevelFilter::ErrorsOnly.includes(l));
+        }
+    }
+
+    #[test]
+    fn level_filter_errors_and_warnings_skips_the_quiet_levels() {
+        assert!(LevelFilter::ErrorsAndWarnings.includes(LogLevel::Error));
+        assert!(LevelFilter::ErrorsAndWarnings.includes(LogLevel::Warn));
+        for l in [
+            LogLevel::Log,
+            LogLevel::Info,
+            LogLevel::Debug,
+            LogLevel::Trace,
+        ] {
+            assert!(!LevelFilter::ErrorsAndWarnings.includes(l));
+        }
+    }
+
+    #[test]
+    fn iter_filtered_all_yields_every_entry() {
+        let c = seeded_console();
+        let collected: Vec<_> = c.iter_filtered(LevelFilter::All).map(|e| e.level).collect();
+        assert_eq!(collected.len(), 6);
+    }
+
+    #[test]
+    fn iter_filtered_errors_only_picks_one() {
+        let c = seeded_console();
+        let collected: Vec<_> = c
+            .iter_filtered(LevelFilter::ErrorsOnly)
+            .map(|e| e.message.clone())
+            .collect();
+        assert_eq!(collected, vec!["e1"]);
+        assert_eq!(c.count_filtered(LevelFilter::ErrorsOnly), 1);
+    }
+
+    #[test]
+    fn iter_filtered_errors_and_warnings_picks_two_in_order() {
+        let c = seeded_console();
+        // Preserve insertion order: warning came before error in the seed.
+        let collected: Vec<_> = c
+            .iter_filtered(LevelFilter::ErrorsAndWarnings)
+            .map(|e| e.message.clone())
+            .collect();
+        assert_eq!(collected, vec!["w1", "e1"]);
+        assert_eq!(c.count_filtered(LevelFilter::ErrorsAndWarnings), 2);
+    }
+
+    #[test]
+    fn default_level_filter_is_all() {
+        // Catches an accidental change of the Default impl that would
+        // silently start hiding entries from new consoles.
+        assert_eq!(LevelFilter::default(), LevelFilter::All);
     }
 }

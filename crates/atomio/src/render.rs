@@ -2193,29 +2193,38 @@ impl AtomioWindow {
     }
 
     fn render_console_body(&self) -> gpui::Div {
-        let entries: Vec<_> = self
+        let total = self.console.len();
+        // iter_filtered is one-way; collect chronologically then take the
+        // tail so the 200-entry cap stays anchored to the newest entries.
+        let all_filtered: Vec<_> = self
             .console
-            .entries()
-            .iter()
-            .rev()
-            .take(200)
+            .iter_filtered(self.console_filter)
             .cloned()
             .collect();
-        let header = format!(
-            "{} entries · {} scripts loaded",
-            self.console.len(),
-            self.scripts.len()
-        );
+        let matched = all_filtered.len();
+        let start = matched.saturating_sub(200);
+        let entries = all_filtered[start..].to_vec();
+        let header = match self.console_filter {
+            console::LevelFilter::All => format!(
+                "{total} entries · {} scripts loaded · cmd+shift+p Console: Errors Only",
+                self.scripts.len()
+            ),
+            _ => format!(
+                "{matched}/{total} entries · filter: {} · cmd+shift+p Console: Show All",
+                self.console_filter.label()
+            ),
+        };
         let mut list = div().flex().flex_col().px_3().py_1().text_xs();
         list = list.child(div().text_color(rgb(theme::TX_4)).pb_1().child(header));
         if entries.is_empty() {
-            list = list.child(
-                div()
-                    .text_color(rgb(theme::TX_4))
-                    .child("(no entries — cmd+shift+d to connect)"),
-            );
+            let msg = if matches!(self.console_filter, console::LevelFilter::All) {
+                "(no entries — cmd+shift+d to connect)"
+            } else {
+                "(no entries match the filter — Console: Show All to reset)"
+            };
+            list = list.child(div().text_color(rgb(theme::TX_4)).child(msg));
         } else {
-            for entry in entries.into_iter().rev() {
+            for entry in entries {
                 let tag_color = log_level_color(entry.level);
                 let row = div()
                     .flex()

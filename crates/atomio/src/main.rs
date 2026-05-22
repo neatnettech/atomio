@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cdp_bridge::{ConnectionState, DebuggerBridge, DebuggerCommand, DebuggerEvent};
-use console::Console;
+use console::{Console, LevelFilter};
 use debugger::breakpoints::BreakpointRegistry;
 use debugger::scripts::ScriptRegistry;
 use editor_core::{Buffer, CommandRegistry, EditorState};
@@ -222,6 +222,10 @@ struct AtomioWindow {
     palette_selected: usize,
     /// Console log buffer fed by the CDP bridge.
     console: Console,
+    /// Active severity filter for the console pane. Defaults to
+    /// [`LevelFilter::All`] -- the user can flip to "errors+warnings"
+    /// or "errors only" via the palette to silence log noise.
+    console_filter: LevelFilter,
     /// Current debugger connection state, mirrored from the worker thread.
     connection: ConnectionState,
     /// Bridge to the CDP worker thread. `None` until the runtime initialises it.
@@ -392,6 +396,9 @@ fn build_command_registry() -> CommandRegistry {
     reg.register("Network: Clear", "clear_network");
     reg.register("Network: Filter", "network_filter");
     reg.register("Network: Clear Filter", "network_clear_filter");
+    reg.register("Console: Show All", "console_filter_all");
+    reg.register("Console: Errors + Warnings", "console_filter_warn");
+    reg.register("Console: Errors Only", "console_filter_err");
     reg.register("Components: Load Demo Tree", "components_load_demo");
     reg.register("Components: Clear", "components_clear");
     reg.register("Components: Filter", "components_filter_open");
@@ -1163,6 +1170,9 @@ impl AtomioWindow {
             "connect" => self.on_connect(&Connect, window, cx),
             "disconnect" => self.on_disconnect(&Disconnect, window, cx),
             "clear_console" => self.on_clear_console(&ClearConsole, window, cx),
+            "console_filter_all" => self.set_console_filter(LevelFilter::All, cx),
+            "console_filter_warn" => self.set_console_filter(LevelFilter::ErrorsAndWarnings, cx),
+            "console_filter_err" => self.set_console_filter(LevelFilter::ErrorsOnly, cx),
             "open_first_script" => self.on_open_first_script(&OpenFirstScript, window, cx),
             "open_log_file" => self.on_open_log_file(&OpenLogFile, window, cx),
             "debug_resume" => self.on_debug_resume(&DebugResume, window, cx),
@@ -1903,6 +1913,15 @@ impl AtomioWindow {
     pub(crate) fn open_palette_for_watch(&mut self, cx: &mut Context<Self>) {
         self.palette_query = Some("=".to_string());
         self.palette_selected = 0;
+        cx.notify();
+    }
+
+    /// Update the console-pane severity filter and surface the change
+    /// in the status bar so users see the switch (the affected pane may
+    /// not be visible).
+    pub(crate) fn set_console_filter(&mut self, filter: LevelFilter, cx: &mut Context<Self>) {
+        self.console_filter = filter;
+        self.status = format!("console filter: {}", filter.label()).into();
         cx.notify();
     }
 
@@ -2663,6 +2682,7 @@ fn main() {
                             palette_query: None,
                             palette_selected: 0,
                             console: Console::new(),
+                            console_filter: LevelFilter::All,
                             connection: ConnectionState::Disconnected,
                             bridge: Some(bridge),
                             scripts: ScriptRegistry::new(),
