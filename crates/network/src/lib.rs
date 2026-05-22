@@ -126,6 +126,23 @@ pub enum RequestState {
     Failed { reason: String },
 }
 
+/// Source location for a request initiator. Populated from the top
+/// stack frame of CDP `Network.requestWillBeSent.initiator.stack`
+/// when the runtime captured one (asynchronous boundaries can erase
+/// the stack entirely, in which case [`NetworkRequest::initiator`]
+/// is `None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitiatorLocation {
+    pub url: String,
+    /// Zero-based line number.
+    pub line: u32,
+    /// Zero-based column number.
+    pub column: u32,
+    /// Optional JS function name reported by the runtime. Empty
+    /// string when the engine left it blank.
+    pub function_name: String,
+}
+
 /// One captured request with its lifecycle state and metadata.
 #[derive(Debug, Clone)]
 pub struct NetworkRequest {
@@ -143,6 +160,10 @@ pub struct NetworkRequest {
     pub resp_headers: Vec<(String, String)>,
     /// Optional WebSocket frames captured for upgraded requests.
     pub ws_frames: Vec<WsFrame>,
+    /// Where in user code this request was triggered from, when CDP
+    /// captured a stack. `None` for boundary requests (initial page
+    /// load, async work past a stack-clearing yield, etc).
+    pub initiator: Option<InitiatorLocation>,
 }
 
 /// One WebSocket frame (sent or received).
@@ -197,6 +218,7 @@ impl NetworkRegistry {
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
         let req_headers = parse_headers(req.get("headers"));
+        let initiator = parse_initiator(params.get("initiator"));
 
         let entry = NetworkRequest {
             id: id.clone(),
@@ -208,6 +230,7 @@ impl NetworkRegistry {
             req_headers,
             resp_headers: Vec::new(),
             ws_frames: Vec::new(),
+            initiator,
         };
         self.insert(entry);
         self.get(&id)
@@ -390,6 +413,48 @@ fn parse_headers(value: Option<&Value>) -> Vec<(String, String)> {
     obj.iter()
         .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
         .collect()
+}
+
+/// Extract the topmost stack frame from a CDP `initiator` payload.
+///
+/// CDP shapes the field as:
+/// `{ "type": "script", "stack": { "callFrames": [{...}, ...] }, ... }`
+///
+/// The initiator can also be `"parser"` (HTML parser triggered, no
+/// stack), `"preflight"`, or `"other"` -- these all return `None`. A
+/// `script` initiator without any captured frames also yields `None`;
+/// the runtime drops the stack on async boundaries and we honour that
+/// by reporting no location rather than pointing at the wrong line.
+fn parse_initiator(value: Option<&Value>) -> Option<InitiatorLocation> {
+    let initiator = value?;
+    let frame = initiator
+        .get("stack")?
+        .get("callFrames")?
+        .as_array()?
+        .first()?;
+    let url = frame.get("url").and_then(|v| v.as_str())?.to_string();
+    if url.is_empty() {
+        // CDP sometimes emits a frame with everything blank when the
+        // engine knows there's *a* frame but couldn't symbolicate it.
+        // Pretend it wasn't there -- the chip would be useless.
+        return None;
+    }
+    let line = frame.get("lineNumber").and_then(|v| v.as_u64())? as u32;
+    let column = frame
+        .get("columnNumber")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let function_name = frame
+        .get("functionName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some(InitiatorLocation {
+        url,
+        line,
+        column,
+        function_name,
+    })
 }
 
 /// Format a byte count for display in the request list. Uses 1024-based
@@ -803,5 +868,113 @@ mod tests {
         .unwrap();
         // c: left pending -- must NOT contribute.
         assert_eq!(reg.total_bytes(), 3072);
+    }
+
+    #[test]
+    fn initiator_captured_from_top_stack_frame() {
+        let mut reg = NetworkRegistry::new();
+        let payload = serde_json::json!({
+            "requestId": "r1",
+            "request": {"url": "https://api/x", "method": "GET"},
+            "timestamp": 1.0,
+            "initiator": {
+                "type": "script",
+                "stack": {
+                    "callFrames": [
+                        {"url": "app.bundle.js", "lineNumber": 42, "columnNumber": 4, "functionName": "fetchUser"},
+                        {"url": "app.bundle.js", "lineNumber": 100, "columnNumber": 0, "functionName": "main"}
+                    ]
+                }
+            }
+        });
+        reg.on_request_will_be_sent(&payload).unwrap();
+        let initiator = reg.get("r1").unwrap().initiator.as_ref().unwrap();
+        assert_eq!(initiator.url, "app.bundle.js");
+        assert_eq!(initiator.line, 42);
+        assert_eq!(initiator.column, 4);
+        assert_eq!(initiator.function_name, "fetchUser");
+    }
+
+    #[test]
+    fn initiator_absent_for_parser_or_other_types() {
+        let mut reg = NetworkRegistry::new();
+        // No `initiator` field at all.
+        reg.on_request_will_be_sent(&serde_json::json!({
+            "requestId": "a",
+            "request": {"url": "u", "method": "GET"},
+            "timestamp": 0.0,
+        }))
+        .unwrap();
+        assert!(reg.get("a").unwrap().initiator.is_none());
+
+        // Parser-initiated -- no stack.
+        reg.on_request_will_be_sent(&serde_json::json!({
+            "requestId": "b",
+            "request": {"url": "u", "method": "GET"},
+            "timestamp": 0.0,
+            "initiator": {"type": "parser", "url": "index.html"},
+        }))
+        .unwrap();
+        assert!(reg.get("b").unwrap().initiator.is_none());
+    }
+
+    #[test]
+    fn initiator_absent_when_call_frames_empty() {
+        let mut reg = NetworkRegistry::new();
+        reg.on_request_will_be_sent(&serde_json::json!({
+            "requestId": "e",
+            "request": {"url": "u", "method": "GET"},
+            "timestamp": 0.0,
+            "initiator": {
+                "type": "script",
+                "stack": {"callFrames": []}
+            }
+        }))
+        .unwrap();
+        assert!(reg.get("e").unwrap().initiator.is_none());
+    }
+
+    #[test]
+    fn initiator_skipped_when_top_frame_url_is_blank() {
+        // Hermes occasionally emits a frame skeleton without a real
+        // URL when symbolication failed; we drop the chip rather than
+        // dangle a click that goes nowhere.
+        let mut reg = NetworkRegistry::new();
+        reg.on_request_will_be_sent(&serde_json::json!({
+            "requestId": "blank",
+            "request": {"url": "u", "method": "GET"},
+            "timestamp": 0.0,
+            "initiator": {
+                "type": "script",
+                "stack": {
+                    "callFrames": [
+                        {"url": "", "lineNumber": 0, "columnNumber": 0, "functionName": ""}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(reg.get("blank").unwrap().initiator.is_none());
+    }
+
+    #[test]
+    fn initiator_function_name_defaults_to_empty_string() {
+        let mut reg = NetworkRegistry::new();
+        reg.on_request_will_be_sent(&serde_json::json!({
+            "requestId": "anon",
+            "request": {"url": "u", "method": "GET"},
+            "timestamp": 0.0,
+            "initiator": {
+                "type": "script",
+                "stack": {
+                    "callFrames": [
+                        {"url": "app.js", "lineNumber": 1, "columnNumber": 0}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let initiator = reg.get("anon").unwrap().initiator.as_ref().unwrap();
+        assert_eq!(initiator.function_name, "");
     }
 }
