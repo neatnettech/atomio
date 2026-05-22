@@ -346,6 +346,63 @@ fn parse_headers(value: Option<&Value>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Format a byte count for display in the request list. Uses 1024-based
+/// units to match Chrome DevTools. Values under 1 KB render as `"N B"`;
+/// larger values use one decimal: `"1.5 KB"`, `"3.2 MB"`, `"1.0 GB"`.
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    if bytes < KB {
+        return format!("{bytes} B");
+    }
+    let (n, unit) = if bytes < MB {
+        (bytes as f64 / KB as f64, "KB")
+    } else if bytes < GB {
+        (bytes as f64 / MB as f64, "MB")
+    } else {
+        (bytes as f64 / GB as f64, "GB")
+    };
+    format!("{n:.1} {unit}")
+}
+
+impl NetworkRequest {
+    /// Bytes received once the response finished loading. `None` while the
+    /// request is still pending or has only headers; `Some(0)` for failed
+    /// requests so the UI can render `"0 B"` rather than `"-"`.
+    pub fn encoded_bytes(&self) -> Option<u64> {
+        match &self.state {
+            RequestState::Done { encoded_bytes, .. } => Some(*encoded_bytes),
+            RequestState::Failed { .. } => Some(0),
+            _ => None,
+        }
+    }
+
+    /// Display string for the size column. `"-"` while pending, otherwise
+    /// the byte count formatted via [`format_bytes`].
+    pub fn size_label(&self) -> String {
+        match self.encoded_bytes() {
+            Some(b) => format_bytes(b),
+            None => "-".to_string(),
+        }
+    }
+}
+
+impl NetworkRegistry {
+    /// Total bytes received across all completed requests. Pending /
+    /// headers-only / failed requests contribute nothing. Useful for the
+    /// pane header to show cumulative download size at a glance.
+    pub fn total_bytes(&self) -> u64 {
+        self.items
+            .iter()
+            .filter_map(|r| match &r.state {
+                RequestState::Done { encoded_bytes, .. } => Some(*encoded_bytes),
+                _ => None,
+            })
+            .sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +543,118 @@ mod tests {
         }));
         reg.clear();
         assert!(reg.is_empty());
+    }
+
+    #[test]
+    fn format_bytes_below_kilobyte() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1), "1 B");
+        assert_eq!(format_bytes(999), "999 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+    }
+
+    #[test]
+    fn format_bytes_kilobyte_to_megabyte() {
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(2_048), "2.0 KB");
+        assert_eq!(format_bytes(1024 * 1024 - 1), "1024.0 KB");
+    }
+
+    #[test]
+    fn format_bytes_megabyte_and_above() {
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(format_bytes(1024 * 1024 * 5 / 2), "2.5 MB");
+        assert_eq!(format_bytes(1024_u64.pow(3)), "1.0 GB");
+        assert_eq!(format_bytes(1024_u64.pow(3) * 3), "3.0 GB");
+    }
+
+    #[test]
+    fn encoded_bytes_only_present_when_done_or_failed() {
+        let mut reg = NetworkRegistry::new();
+        // Pending: no bytes yet.
+        reg.on_request_will_be_sent(&serde_json::json!({
+            "requestId": "p",
+            "request": {"url": "u", "method": "GET"},
+            "timestamp": 0.0,
+        }))
+        .unwrap();
+        assert!(reg.get("p").unwrap().encoded_bytes().is_none());
+        assert_eq!(reg.get("p").unwrap().size_label(), "-");
+
+        // Promote to Done: bytes available.
+        reg.on_response_received(&serde_json::json!({
+            "requestId": "p",
+            "response": {"status": 200, "mimeType": "application/json", "headers": {}},
+        }))
+        .unwrap();
+        reg.on_loading_finished(&serde_json::json!({
+            "requestId": "p",
+            "encodedDataLength": 4096.0,
+            "timestamp": 1.0,
+        }))
+        .unwrap();
+        assert_eq!(reg.get("p").unwrap().encoded_bytes(), Some(4096));
+        assert_eq!(reg.get("p").unwrap().size_label(), "4.0 KB");
+    }
+
+    #[test]
+    fn failed_request_reports_zero_bytes() {
+        let mut reg = NetworkRegistry::new();
+        reg.on_request_will_be_sent(&serde_json::json!({
+            "requestId": "f",
+            "request": {"url": "u", "method": "GET"},
+            "timestamp": 0.0,
+        }))
+        .unwrap();
+        reg.on_loading_failed(&serde_json::json!({
+            "requestId": "f",
+            "errorText": "net::ERR_FAILED",
+        }))
+        .unwrap();
+        assert_eq!(reg.get("f").unwrap().encoded_bytes(), Some(0));
+        assert_eq!(reg.get("f").unwrap().size_label(), "0 B");
+    }
+
+    #[test]
+    fn total_bytes_sums_only_completed() {
+        let mut reg = NetworkRegistry::new();
+        let send = |reg: &mut NetworkRegistry, id: &str| {
+            reg.on_request_will_be_sent(&serde_json::json!({
+                "requestId": id,
+                "request": {"url": "u", "method": "GET"},
+                "timestamp": 0.0,
+            }))
+            .unwrap();
+        };
+        send(&mut reg, "a");
+        send(&mut reg, "b");
+        send(&mut reg, "c");
+        // a: complete with 1KB.
+        reg.on_response_received(&serde_json::json!({
+            "requestId": "a",
+            "response": {"status": 200, "mimeType": "x", "headers": {}},
+        }))
+        .unwrap();
+        reg.on_loading_finished(&serde_json::json!({
+            "requestId": "a",
+            "encodedDataLength": 1024.0,
+            "timestamp": 1.0,
+        }))
+        .unwrap();
+        // b: complete with 2KB.
+        reg.on_response_received(&serde_json::json!({
+            "requestId": "b",
+            "response": {"status": 200, "mimeType": "x", "headers": {}},
+        }))
+        .unwrap();
+        reg.on_loading_finished(&serde_json::json!({
+            "requestId": "b",
+            "encodedDataLength": 2048.0,
+            "timestamp": 1.0,
+        }))
+        .unwrap();
+        // c: left pending -- must NOT contribute.
+        assert_eq!(reg.total_bytes(), 3072);
     }
 }
