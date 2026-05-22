@@ -764,7 +764,7 @@ impl AtomioWindow {
             .child(pane.label());
 
         let body = match pane {
-            DockPane::Console => self.render_console_body(),
+            DockPane::Console => self.render_console_body(cx),
             DockPane::Files => self.render_files_body(cx),
             DockPane::Debugger => self.render_debugger_body(cx),
             DockPane::Simulator => self.render_simulator_body(cx),
@@ -2192,7 +2192,7 @@ impl AtomioWindow {
         )
     }
 
-    fn render_console_body(&self) -> gpui::Div {
+    fn render_console_body(&self, cx: &mut Context<Self>) -> gpui::Div {
         let total = self.console.len();
         // iter_filtered is one-way; collect chronologically then take the
         // tail so the 200-entry cap stays anchored to the newest entries.
@@ -2224,11 +2224,18 @@ impl AtomioWindow {
             };
             list = list.child(div().text_color(rgb(theme::TX_4)).child(msg));
         } else {
-            for entry in entries {
+            for (idx, entry) in entries.into_iter().enumerate() {
                 let tag_color = log_level_color(entry.level);
-                let row = div()
+                let location_label = entry
+                    .location
+                    .as_ref()
+                    .map(|loc| format!("{} :{}", url_basename(&loc.url), loc.line + 1));
+                let click_target = entry.location.clone();
+                let mut row = div()
+                    .id(SharedString::from(format!("console-{}-{}", entry.seq, idx)))
                     .flex()
                     .flex_row()
+                    .items_center()
                     .gap_2()
                     .child(
                         div()
@@ -2236,7 +2243,24 @@ impl AtomioWindow {
                             .text_color(rgb(tag_color))
                             .child(entry.level.tag()),
                     )
-                    .child(div().text_color(rgb(theme::TX_1)).child(entry.message));
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgb(theme::TX_1))
+                            .child(entry.message.clone()),
+                    );
+                if let Some(label) = location_label {
+                    row = row.child(
+                        div()
+                            .text_color(rgb(theme::TX_4))
+                            .child(SharedString::from(label)),
+                    );
+                }
+                if let Some(loc) = click_target {
+                    row = row.on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.open_source_at(loc.url.clone(), loc.line, cx);
+                    }));
+                }
                 list = list.child(row);
             }
         }
