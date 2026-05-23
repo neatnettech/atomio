@@ -236,6 +236,16 @@ pub fn performance_get_metrics() -> CdpRequest {
     CdpRequest::new("Performance.getMetrics")
 }
 
+/// `Network.getResponseBody` -- fetch the response body for a finished
+/// request. The response carries `body` (string) and `base64Encoded`
+/// (bool); binary payloads arrive base64-encoded.
+pub fn network_get_response_body(request_id: &str) -> CdpRequest {
+    CdpRequest::with_params(
+        "Network.getResponseBody",
+        serde_json::json!({ "requestId": request_id }),
+    )
+}
+
 /// `Debugger.evaluateOnCallFrame` -- evaluate an expression in the
 /// scope of a paused call frame (so locals/closure refs resolve).
 pub fn evaluate_on_call_frame(call_frame_id: &str, expression: &str) -> CdpRequest {
@@ -280,6 +290,14 @@ mod tests {
         let req = set_breakpoint_by_url("file:///x.js", 1, None, Some("count > 5"));
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["params"]["condition"], "count > 5");
+    }
+
+    #[test]
+    fn get_response_body_carries_request_id() {
+        let req = network_get_response_body("req-42");
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["method"], "Network.getResponseBody");
+        assert_eq!(json["params"]["requestId"], "req-42");
     }
 
     #[test]

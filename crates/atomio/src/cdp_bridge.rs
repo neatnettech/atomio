@@ -19,8 +19,8 @@ use debugger::breakpoints::BreakpointId;
 use debugger::cdp::{
     debugger_enable, debugger_pause, debugger_resume, debugger_step_into, debugger_step_out,
     debugger_step_over, evaluate_on_call_frame, get_properties, network_enable,
-    page_capture_screenshot, page_enable, performance_enable, performance_get_metrics,
-    remove_breakpoint, runtime_enable, set_breakpoint_by_url, CdpMessage,
+    network_get_response_body, page_capture_screenshot, page_enable, performance_enable,
+    performance_get_metrics, remove_breakpoint, runtime_enable, set_breakpoint_by_url, CdpMessage,
 };
 use debugger::metro::{fetch_source, scan_localhost};
 use debugger::scripts::Script;
@@ -86,6 +86,12 @@ pub enum DebuggerCommand {
     /// emitted as [`DebuggerEvent::ScreenshotCaptured`] with the
     /// base64-encoded payload.
     CaptureScreenshot,
+    /// Fetch the response body for a finished network request via
+    /// `Network.getResponseBody`. Result emitted as
+    /// [`DebuggerEvent::ResponseBody`] keyed by the same request id.
+    GetResponseBody {
+        request_id: String,
+    },
     /// Step controls -- map directly to CDP `Debugger.*` methods.
     Resume,
     StepOver,
@@ -160,6 +166,14 @@ pub enum DebuggerEvent {
     /// Result of [`DebuggerCommand::CaptureScreenshot`]. Carries the raw
     /// base64-encoded PNG payload as it arrived from CDP; UI decodes.
     ScreenshotCaptured { data_base64: String },
+    /// Result of [`DebuggerCommand::GetResponseBody`]. `request_id`
+    /// echoes the request whose body this is; `base64_encoded` flags
+    /// binary payloads.
+    ResponseBody {
+        request_id: String,
+        body: String,
+        base64_encoded: bool,
+    },
 }
 
 /// Coarse connection state. Detailed CDP state lives in the worker.
@@ -233,6 +247,9 @@ enum PendingRequest {
     /// `Page.captureScreenshot` — no payload; presence == "this is a
     /// screenshot response".
     Screenshot,
+    /// `Network.getResponseBody` — carries the request id whose body
+    /// this response delivers, so the UI can store it on the right row.
+    ResponseBody(String),
 }
 
 /// Pending CDP requests, keyed by request id. Drained in the response
@@ -282,6 +299,20 @@ async fn worker_loop(cmd_rx: Receiver<DebuggerCommand>, evt_tx: Sender<DebuggerE
                     .insert(req.id, PendingRequest::Screenshot);
                 if let Err(e) = t.send(&req).await {
                     warn!(target: "atomio::bridge", error = %e, "send captureScreenshot failed");
+                    pending.lock().await.remove(&req.id);
+                }
+            }
+            DebuggerCommand::GetResponseBody { request_id } => {
+                let Some(t) = transport.lock().await.clone() else {
+                    continue;
+                };
+                let req = network_get_response_body(&request_id);
+                pending
+                    .lock()
+                    .await
+                    .insert(req.id, PendingRequest::ResponseBody(request_id));
+                if let Err(e) = t.send(&req).await {
+                    warn!(target: "atomio::bridge", error = %e, "send getResponseBody failed");
                     pending.lock().await.remove(&req.id);
                 }
             }
@@ -638,6 +669,32 @@ async fn connect(
                                 }
                             }
                         }
+                        PendingRequest::ResponseBody(request_id) => match result {
+                            Ok(value) => {
+                                let body = value
+                                    .get("body")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let base64_encoded = value
+                                    .get("base64Encoded")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                let _ = evt_tx.send(DebuggerEvent::ResponseBody {
+                                    request_id,
+                                    body,
+                                    base64_encoded,
+                                });
+                            }
+                            Err(e) => {
+                                warn!(
+                                    target: "atomio::bridge",
+                                    code = e.code,
+                                    msg = %e.message,
+                                    "getResponseBody error"
+                                );
+                            }
+                        },
                     }
                 }
             }
@@ -779,6 +836,7 @@ mod tests {
         p.insert(4, PendingRequest::Inline("foo".to_string()));
         p.insert(5, PendingRequest::Metrics);
         p.insert(6, PendingRequest::Screenshot);
+        p.insert(7, PendingRequest::ResponseBody("req-9".to_string()));
 
         assert!(
             matches!(p.remove(&1), Some(PendingRequest::Breakpoint(b)) if b == BreakpointId(7))
@@ -788,6 +846,7 @@ mod tests {
         assert!(matches!(p.remove(&4), Some(PendingRequest::Inline(s)) if s == "foo"));
         assert!(matches!(p.remove(&5), Some(PendingRequest::Metrics)));
         assert!(matches!(p.remove(&6), Some(PendingRequest::Screenshot)));
+        assert!(matches!(p.remove(&7), Some(PendingRequest::ResponseBody(r)) if r == "req-9"));
         assert!(p.is_empty());
         // Unknown id is a no-op — response handler relies on this.
         assert!(p.remove(&99).is_none());

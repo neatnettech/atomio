@@ -1498,7 +1498,7 @@ impl AtomioWindow {
                         )
                         .child(div().w(px(48.0)).text_color(rgb(theme::TX_4)).child(timing))
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
-                            this.selected_request = Some(id_for_click.clone());
+                            this.select_request(id_for_click.clone());
                             cx.notify();
                         })),
                 );
@@ -1610,6 +1610,23 @@ impl AtomioWindow {
                         .child(format!("{arrow} {preview}")),
                 );
             }
+        }
+        // Response body, fetched lazily on selection. Show a loading hint
+        // for finished requests whose body hasn't arrived yet.
+        if let Some(body) = &req.body {
+            detail = detail.child(div().text_color(rgb(theme::TX_3)).pt_1().child("Body"));
+            detail = detail.child(
+                div()
+                    .text_color(rgb(theme::TX_2))
+                    .child(SharedString::from(body.preview(240))),
+            );
+        } else if matches!(req.state, network::RequestState::Done { .. }) {
+            detail = detail.child(
+                div()
+                    .text_color(rgb(theme::TX_4))
+                    .pt_1()
+                    .child("Body · fetching..."),
+            );
         }
         detail
     }

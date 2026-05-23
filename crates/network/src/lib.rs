@@ -164,6 +164,63 @@ pub struct NetworkRequest {
     /// captured a stack. `None` for boundary requests (initial page
     /// load, async work past a stack-clearing yield, etc).
     pub initiator: Option<InitiatorLocation>,
+    /// Response body, fetched lazily via `Network.getResponseBody` when
+    /// the user selects the request. `None` until fetched (or if the
+    /// fetch failed / the body was evicted by the runtime).
+    pub body: Option<ResponseBody>,
+}
+
+/// A fetched response body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseBody {
+    /// The body as returned by CDP. For text responses this is the
+    /// content; for binary responses (`base64_encoded == true`) it's
+    /// the base64 blob, which the UI summarises rather than dumps.
+    pub data: String,
+    /// Whether `data` is base64-encoded binary rather than text.
+    pub base64_encoded: bool,
+}
+
+impl ResponseBody {
+    /// A single-line, display-ready preview of the body.
+    ///
+    /// - Binary bodies report their decoded size: `(binary, 4.0 KB)`.
+    /// - JSON text is compacted onto one line (whitespace runs
+    ///   collapsed) so a pretty-printed payload doesn't blow out the
+    ///   detail strip.
+    /// - Other text is passed through with whitespace flattened.
+    ///
+    /// `max_len` caps the returned length, appending `...` when the
+    /// preview is truncated.
+    pub fn preview(&self, max_len: usize) -> String {
+        if self.base64_encoded {
+            // base64 expands by 4/3; recover the approximate byte size.
+            let approx_bytes = self.data.len() * 3 / 4;
+            return format!("(binary, {})", format_bytes(approx_bytes as u64));
+        }
+        let flattened: String = {
+            let mut out = String::with_capacity(self.data.len());
+            let mut last_was_space = false;
+            for c in self.data.chars() {
+                if c.is_whitespace() {
+                    if !last_was_space {
+                        out.push(' ');
+                        last_was_space = true;
+                    }
+                } else {
+                    out.push(c);
+                    last_was_space = false;
+                }
+            }
+            out.trim().to_string()
+        };
+        if flattened.chars().count() > max_len {
+            let head: String = flattened.chars().take(max_len).collect();
+            format!("{head}...")
+        } else {
+            flattened
+        }
+    }
 }
 
 /// One WebSocket frame (sent or received).
@@ -231,6 +288,7 @@ impl NetworkRegistry {
             resp_headers: Vec::new(),
             ws_frames: Vec::new(),
             initiator,
+            body: None,
         };
         self.insert(entry);
         self.get(&id)
@@ -296,6 +354,23 @@ impl NetworkRegistry {
             .to_string();
         let item = self.get_mut(id)?;
         item.state = RequestState::Failed { reason };
+        self.get(id)
+    }
+
+    /// Store a fetched response body against a request. No-op if the
+    /// request id is unknown (it may have been evicted between the
+    /// fetch request and its response). Returns the updated request.
+    pub fn set_response_body(
+        &mut self,
+        id: &str,
+        data: impl Into<String>,
+        base64_encoded: bool,
+    ) -> Option<&NetworkRequest> {
+        let item = self.get_mut(id)?;
+        item.body = Some(ResponseBody {
+            data: data.into(),
+            base64_encoded,
+        });
         self.get(id)
     }
 
@@ -1110,5 +1185,52 @@ mod tests {
             reg.count_filtered_kinds("", true),
             reg.iter_filtered_kinds("", true).count()
         );
+    }
+
+    #[test]
+    fn set_response_body_stores_text() {
+        let mut reg = NetworkRegistry::new();
+        req_with_kind(&mut reg, "r", "Fetch");
+        assert!(reg.get("r").unwrap().body.is_none());
+        reg.set_response_body("r", "{\"ok\":true}", false).unwrap();
+        let body = reg.get("r").unwrap().body.as_ref().unwrap();
+        assert_eq!(body.data, "{\"ok\":true}");
+        assert!(!body.base64_encoded);
+    }
+
+    #[test]
+    fn set_response_body_unknown_id_is_noop() {
+        let mut reg = NetworkRegistry::new();
+        assert!(reg.set_response_body("ghost", "x", false).is_none());
+    }
+
+    #[test]
+    fn response_body_preview_compacts_json_whitespace() {
+        let body = ResponseBody {
+            data: "{\n  \"name\": \"Pete\",\n  \"age\": 31\n}".to_string(),
+            base64_encoded: false,
+        };
+        assert_eq!(body.preview(120), "{ \"name\": \"Pete\", \"age\": 31 }");
+    }
+
+    #[test]
+    fn response_body_preview_truncates_long_text() {
+        let body = ResponseBody {
+            data: "x".repeat(500),
+            base64_encoded: false,
+        };
+        let p = body.preview(80);
+        assert!(p.ends_with("..."));
+        assert_eq!(p.chars().count(), 80 + 3);
+    }
+
+    #[test]
+    fn response_body_preview_summarises_binary() {
+        // 4096 base64 chars decode to ~3072 bytes.
+        let body = ResponseBody {
+            data: "A".repeat(4096),
+            base64_encoded: true,
+        };
+        assert_eq!(body.preview(120), "(binary, 3.0 KB)");
     }
 }
