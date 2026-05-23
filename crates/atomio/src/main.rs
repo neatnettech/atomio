@@ -32,7 +32,7 @@ use gpui::{
 };
 use inspector::{CallStack, Property, WatchList};
 use language::{highlight, HighlightKind, Language};
-use network::{NetworkRegistry, WsDirection};
+use network::{NetworkRegistry, RequestState, WsDirection};
 use react_tree::{ComponentTree, NodeId};
 use tracing::debug;
 use workspace::{AppState, Recents, Watcher as WorkspaceWatcher, Workspace};
@@ -1991,6 +1991,22 @@ impl AtomioWindow {
         cx.notify();
     }
 
+    /// Select a network request and lazily fetch its response body the
+    /// first time it's selected. The body fetch only fires for finished
+    /// requests (CDP can't return a body for a still-pending one) that
+    /// don't already have a cached body.
+    pub(crate) fn select_request(&mut self, id: String) {
+        self.selected_request = Some(id.clone());
+        let needs_body = self
+            .network
+            .get(&id)
+            .map(|r| r.body.is_none() && matches!(r.state, RequestState::Done { .. }))
+            .unwrap_or(false);
+        if needs_body {
+            self.send_debug(DebuggerCommand::GetResponseBody { request_id: id });
+        }
+    }
+
     /// Drop the selected request if it no longer survives the active
     /// filters. Shared between the text-filter and api-only paths.
     fn reconcile_network_selection(&mut self) {
@@ -2363,6 +2379,15 @@ impl AtomioWindow {
                         }
                         _ => {}
                     }
+                    changed = true;
+                }
+                DebuggerEvent::ResponseBody {
+                    request_id,
+                    body,
+                    base64_encoded,
+                } => {
+                    self.network
+                        .set_response_body(&request_id, body, base64_encoded);
                     changed = true;
                 }
             }
