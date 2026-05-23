@@ -7,53 +7,43 @@
   "include-v-in-tag": true,
   "packages": {
     "crates/atomio": {
-      "package-name": "atomio",
-      "changelog-path": "../../CHANGELOG.md"
+      "package-name": "atomio"
     },
     "crates/editor_core": {
       "package-name": "editor_core",
-      "skip-github-release": true,
-      "changelog-path": "../../CHANGELOG.md"
+      "skip-github-release": true
     },
     "crates/language": {
       "package-name": "language",
-      "skip-github-release": true,
-      "changelog-path": "../../CHANGELOG.md"
+      "skip-github-release": true
     },
     "crates/debugger": {
       "package-name": "debugger",
-      "skip-github-release": true,
-      "changelog-path": "../../CHANGELOG.md"
+      "skip-github-release": true
     },
     "crates/console": {
       "package-name": "console",
-      "skip-github-release": true,
-      "changelog-path": "../../CHANGELOG.md"
+      "skip-github-release": true
     },
     "crates/inspector": {
       "package-name": "inspector",
-      "skip-github-release": true,
-      "changelog-path": "../../CHANGELOG.md"
+      "skip-github-release": true
     },
     "crates/network": {
       "package-name": "network",
-      "skip-github-release": true,
-      "changelog-path": "../../CHANGELOG.md"
+      "skip-github-release": true
     },
     "crates/react_tree": {
       "package-name": "react_tree",
-      "skip-github-release": true,
-      "changelog-path": "../../CHANGELOG.md"
+      "skip-github-release": true
     },
     "crates/workspace": {
       "package-name": "workspace",
-      "skip-github-release": true,
-      "changelog-path": "../../CHANGELOG.md"
+      "skip-github-release": true
     },
     "crates/terminal": {
       "package-name": "terminal",
-      "skip-github-release": true,
-      "changelog-path": "../../CHANGELOG.md"
+      "skip-github-release": true
     }
   }
 }
