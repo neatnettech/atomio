@@ -368,6 +368,26 @@ impl NetworkRegistry {
         self.iter_filtered(query).count()
     }
 
+    /// Iterate over requests that pass both the URL/method substring
+    /// query AND the `api_only` toggle. `api_only=false` is the same as
+    /// [`Self::iter_filtered`]; `api_only=true` further restricts to
+    /// requests where [`NetworkRequest::is_api_call`] holds. Used by the
+    /// pane when the user enables the "API only" mode -- hides the
+    /// bundle / asset traffic that's noise during API debugging.
+    pub fn iter_filtered_kinds<'a>(
+        &'a self,
+        query: &'a str,
+        api_only: bool,
+    ) -> impl Iterator<Item = &'a NetworkRequest> + 'a {
+        self.iter_filtered(query)
+            .filter(move |r| !api_only || r.is_api_call())
+    }
+
+    /// Match-count for the combined text + kind filter.
+    pub fn count_filtered_kinds(&self, query: &str, api_only: bool) -> usize {
+        self.iter_filtered_kinds(query, api_only).count()
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -496,6 +516,21 @@ impl NetworkRequest {
             Some(b) => format_bytes(b),
             None => "-".to_string(),
         }
+    }
+
+    /// True for requests the user typically wants to inspect while
+    /// debugging an application: `fetch` / `XMLHttpRequest` /
+    /// `WebSocket` / `EventSource`. False for bundle, image, font,
+    /// stylesheet, etc. -- the asset traffic that's noise when you're
+    /// chasing an API call.
+    pub fn is_api_call(&self) -> bool {
+        matches!(
+            self.kind,
+            ResourceKind::Xhr
+                | ResourceKind::Fetch
+                | ResourceKind::WebSocket
+                | ResourceKind::EventSource
+        )
     }
 }
 
@@ -976,5 +1011,104 @@ mod tests {
         .unwrap();
         let initiator = reg.get("anon").unwrap().initiator.as_ref().unwrap();
         assert_eq!(initiator.function_name, "");
+    }
+
+    fn req_with_kind(reg: &mut NetworkRegistry, id: &str, kind: &str) {
+        reg.on_request_will_be_sent(&serde_json::json!({
+            "requestId": id,
+            "request": {"url": format!("https://a/{id}"), "method": "GET"},
+            "type": kind,
+            "timestamp": 0.0,
+        }))
+        .unwrap();
+    }
+
+    #[test]
+    fn is_api_call_for_xhr_fetch_websocket_eventsource() {
+        let mut reg = NetworkRegistry::new();
+        for (id, kind) in [
+            ("a", "XHR"),
+            ("b", "Fetch"),
+            ("c", "WebSocket"),
+            ("d", "EventSource"),
+        ] {
+            req_with_kind(&mut reg, id, kind);
+        }
+        for id in ["a", "b", "c", "d"] {
+            assert!(reg.get(id).unwrap().is_api_call(), "{id} should be API");
+        }
+    }
+
+    #[test]
+    fn is_api_call_false_for_static_assets() {
+        let mut reg = NetworkRegistry::new();
+        for (id, kind) in [
+            ("doc", "Document"),
+            ("css", "Stylesheet"),
+            ("js", "Script"),
+            ("img", "Image"),
+            ("font", "Font"),
+            ("other", "Other"),
+        ] {
+            req_with_kind(&mut reg, id, kind);
+        }
+        for id in ["doc", "css", "js", "img", "font", "other"] {
+            assert!(!reg.get(id).unwrap().is_api_call(), "{id} should be asset");
+        }
+    }
+
+    #[test]
+    fn iter_filtered_kinds_false_passes_through_to_iter_filtered() {
+        let mut reg = NetworkRegistry::new();
+        req_with_kind(&mut reg, "a", "XHR");
+        req_with_kind(&mut reg, "b", "Image");
+        // api_only=false: nothing is hidden.
+        let ids: Vec<_> = reg
+            .iter_filtered_kinds("", false)
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn iter_filtered_kinds_api_only_hides_assets() {
+        let mut reg = NetworkRegistry::new();
+        req_with_kind(&mut reg, "api", "XHR");
+        req_with_kind(&mut reg, "asset", "Image");
+        req_with_kind(&mut reg, "ws", "WebSocket");
+        let ids: Vec<_> = reg
+            .iter_filtered_kinds("", true)
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["api".to_string(), "ws".to_string()]);
+    }
+
+    #[test]
+    fn iter_filtered_kinds_combines_with_text_query() {
+        let mut reg = NetworkRegistry::new();
+        req_with_kind(&mut reg, "users", "XHR");
+        req_with_kind(&mut reg, "posts", "Fetch");
+        req_with_kind(&mut reg, "logo", "Image");
+        // text matches "users" + "posts" (URL contains "a/" + id); narrow
+        // to "user" -- only "users" matches. api_only is satisfied so it
+        // survives.
+        let ids: Vec<_> = reg
+            .iter_filtered_kinds("user", true)
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["users".to_string()]);
+    }
+
+    #[test]
+    fn count_filtered_kinds_matches_iter() {
+        let mut reg = NetworkRegistry::new();
+        req_with_kind(&mut reg, "a", "XHR");
+        req_with_kind(&mut reg, "b", "Image");
+        req_with_kind(&mut reg, "c", "Fetch");
+        assert_eq!(reg.count_filtered_kinds("", true), 2);
+        assert_eq!(
+            reg.count_filtered_kinds("", true),
+            reg.iter_filtered_kinds("", true).count()
+        );
     }
 }

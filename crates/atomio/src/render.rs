@@ -1368,14 +1368,28 @@ impl AtomioWindow {
         let total = self.network.len();
         let total_size = network::format_bytes(self.network.total_bytes());
         let filter = self.network_filter.as_deref().unwrap_or("");
-        let header_text = match &self.network_filter {
-            Some(q) => {
-                let matched = self.network.count_filtered(q);
-                format!(
-                    "{matched}/{total} requests · {total_size} · filter: {q} · cmd+shift+p Network: Clear Filter"
-                )
+        let api_only = self.network_api_only;
+        let any_filter_active = self.network_filter.is_some() || api_only;
+        let header_text = if any_filter_active {
+            let matched = self.network.count_filtered_kinds(filter, api_only);
+            let mut chips = Vec::new();
+            if let Some(q) = &self.network_filter {
+                chips.push(format!("filter: {q}"));
             }
-            None => format!("{total} requests · {total_size} · cmd+shift+p Network: Filter"),
+            if api_only {
+                chips.push("api only".to_string());
+            }
+            let hint = if api_only {
+                "Network: Toggle API Only"
+            } else {
+                "Network: Clear Filter"
+            };
+            format!(
+                "{matched}/{total} requests · {total_size} · {} · cmd+shift+p {hint}",
+                chips.join(" · ")
+            )
+        } else {
+            format!("{total} requests · {total_size} · cmd+shift+p Network: Filter")
         };
         let header = div()
             .px_3()
@@ -1385,7 +1399,11 @@ impl AtomioWindow {
             .child(header_text);
 
         let mut list = div().flex().flex_col();
-        let all: Vec<_> = self.network.iter_filtered(filter).cloned().collect();
+        let all: Vec<_> = self
+            .network
+            .iter_filtered_kinds(filter, api_only)
+            .cloned()
+            .collect();
         let last: Vec<_> = all
             .into_iter()
             .rev()
@@ -1395,8 +1413,8 @@ impl AtomioWindow {
             .rev()
             .collect();
         if last.is_empty() {
-            let msg = if self.network_filter.is_some() {
-                "(no requests match the filter — Network: Clear Filter to reset)"
+            let msg = if any_filter_active {
+                "(no requests match the filter — Network: Clear Filter / Toggle API Only to reset)"
             } else {
                 "(no traffic — fetch / xhr from the running app shows here)"
             };

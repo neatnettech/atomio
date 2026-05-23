@@ -276,6 +276,10 @@ struct AtomioWindow {
     /// `Some(query)` runs `NetworkRegistry::iter_filtered(query)` over the
     /// request list and surfaces a chip in the pane header.
     network_filter: Option<String>,
+    /// When true, the network list hides everything that isn't an
+    /// API call (XHR / fetch / WebSocket / EventSource). Layered on
+    /// top of `network_filter` -- both apply.
+    network_api_only: bool,
     /// React component tree.
     components: ComponentTree,
     /// Selected node in the components pane.
@@ -396,6 +400,7 @@ fn build_command_registry() -> CommandRegistry {
     reg.register("Network: Clear", "clear_network");
     reg.register("Network: Filter", "network_filter");
     reg.register("Network: Clear Filter", "network_clear_filter");
+    reg.register("Network: Toggle API Only", "network_toggle_api_only");
     reg.register("Console: Show All", "console_filter_all");
     reg.register("Console: Errors + Warnings", "console_filter_warn");
     reg.register("Console: Errors Only", "console_filter_err");
@@ -1204,6 +1209,7 @@ impl AtomioWindow {
                 self.set_network_filter("");
                 cx.notify();
             }
+            "network_toggle_api_only" => self.toggle_network_api_only(cx),
             "components_load_demo" => self.on_components_load_demo(&ComponentsLoadDemo, window, cx),
             "components_clear" => self.on_components_clear(&ComponentsClear, window, cx),
             "components_filter_open" => {
@@ -1963,21 +1969,44 @@ impl AtomioWindow {
         } else {
             Some(trimmed.to_string())
         };
-        // The selected request might no longer be in the filtered view; the
-        // detail strip drops out of view in that case, which matches Chrome.
-        if let Some(id) = self.selected_request.as_deref() {
-            let still_visible = self
-                .network
-                .iter_filtered(self.network_filter.as_deref().unwrap_or(""))
-                .any(|r| r.id == id);
-            if !still_visible {
-                self.selected_request = None;
-            }
-        }
+        self.reconcile_network_selection();
         self.status = match &self.network_filter {
             Some(q) => format!("network filter: {q}").into(),
             None => "network filter cleared".into(),
         };
+    }
+
+    /// Flip the API-only mode. Layered on top of `network_filter`, so
+    /// turning it on while a text filter is active just intersects the
+    /// two. Status bar surfaces the new state so the user sees the
+    /// switch even when the network pane isn't visible.
+    pub(crate) fn toggle_network_api_only(&mut self, cx: &mut Context<Self>) {
+        self.network_api_only = !self.network_api_only;
+        self.reconcile_network_selection();
+        self.status = if self.network_api_only {
+            "network: api only".into()
+        } else {
+            "network: showing all".into()
+        };
+        cx.notify();
+    }
+
+    /// Drop the selected request if it no longer survives the active
+    /// filters. Shared between the text-filter and api-only paths.
+    fn reconcile_network_selection(&mut self) {
+        let Some(id) = self.selected_request.as_deref() else {
+            return;
+        };
+        let still_visible = self
+            .network
+            .iter_filtered_kinds(
+                self.network_filter.as_deref().unwrap_or(""),
+                self.network_api_only,
+            )
+            .any(|r| r.id == id);
+        if !still_visible {
+            self.selected_request = None;
+        }
     }
 
     /// Kick off inline-value evaluation for identifiers on the paused
@@ -2702,6 +2731,7 @@ fn main() {
                             network: NetworkRegistry::new(),
                             selected_request: None,
                             network_filter: None,
+                            network_api_only: false,
                             components: ComponentTree::new(),
                             selected_node: None,
                             components_filter: None,
