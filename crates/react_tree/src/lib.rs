@@ -61,10 +61,19 @@ fn render_object_top(o: &serde_json::Map<String, Value>) -> String {
     if o.is_empty() {
         return "{}".into();
     }
-    let mut items: Vec<String> = o
+    // Sort keys so the preview is deterministic. `serde_json::Map` is a
+    // sorted `BTreeMap` by default but becomes an insertion-ordered
+    // `IndexMap` whenever the `preserve_order` feature is in the build --
+    // which it is for the full workspace, since gpui pulls serde_json in
+    // with that feature and Cargo unifies it across every crate. Sorting
+    // here keeps the output identical regardless, and alphabetical is what
+    // Chrome DevTools shows.
+    let mut keys: Vec<&String> = o.keys().collect();
+    keys.sort();
+    let mut items: Vec<String> = keys
         .iter()
         .take(3)
-        .map(|(k, v)| format!("{k}: {}", render_short(v)))
+        .map(|k| format!("{k}: {}", render_short(&o[*k])))
         .collect();
     if o.len() > 3 {
         items.push("...".into());
@@ -590,8 +599,8 @@ mod tests {
 
     #[test]
     fn format_value_short_top_object_keeps_keys() {
-        // serde_json::Map defaults to BTreeMap -- keys come out
-        // alphabetical, which is also what Chrome DevTools shows.
+        // Keys are sorted alphabetically for a deterministic preview,
+        // which is also what Chrome DevTools shows.
         let v = serde_json::json!({"title": "Hello", "count": 3, "enabled": true});
         assert_eq!(
             format_value_short(&v),
@@ -608,8 +617,8 @@ mod tests {
     #[test]
     fn format_value_short_object_with_overflow_keys() {
         let v = serde_json::json!({"a": 1, "b": 2, "c": 3, "d": 4});
-        // serde_json::Map preserves insertion order so first three are
-        // a/b/c. The fourth is replaced by "...".
+        // Keys are sorted, so the first three are a/b/c and the fourth
+        // is replaced by "...".
         assert_eq!(format_value_short(&v), "{a: 1, b: 2, c: 3, ...}");
     }
 
@@ -623,7 +632,7 @@ mod tests {
     fn format_value_short_collapses_nested_objects() {
         // Nested objects render as `{...}` (non-empty) or `{}` (empty)
         // to keep the preview a single readable line. Top-level keys
-        // come out alphabetical (BTreeMap-backed serde_json::Map).
+        // come out alphabetical (sorted by the formatter).
         let v = serde_json::json!({"style": {"flex": 1}, "blank": {}, "title": "x"});
         assert_eq!(
             format_value_short(&v),
