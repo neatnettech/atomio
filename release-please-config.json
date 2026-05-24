@@ -5,6 +5,24 @@
   "bump-patch-for-minor-pre-major": false,
   "include-component-in-tag": false,
   "include-v-in-tag": true,
+  "plugins": [
+    {
+      "type": "linked-versions",
+      "groupName": "atomio",
+      "components": [
+        "atomio",
+        "editor_core",
+        "language",
+        "debugger",
+        "console",
+        "inspector",
+        "network",
+        "react_tree",
+        "workspace",
+        "terminal"
+      ]
+    }
+  ],
   "packages": {
     "crates/atomio": {
       "package-name": "atomio"
