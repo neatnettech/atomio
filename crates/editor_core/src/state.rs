@@ -127,6 +127,21 @@ pub struct EditorState {
     break_group: bool,
 }
 
+/// What a workspace tick should do when the open buffer's backing file
+/// changed on disk. The caller owns the IO (stat + reload); this is the
+/// pure policy so it can be unit-tested without touching a filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalEdit {
+    /// Do nothing: the buffer is read-only, or the file didn't change.
+    Ignore,
+    /// The file changed but the buffer has unsaved edits -- keep them
+    /// rather than clobbering, and let the caller surface a nudge.
+    KeepDirty,
+    /// The file changed and the buffer is clean -- safe to reload in
+    /// place (cursor preserved via `reload_buffer`).
+    Reload,
+}
+
 impl EditorState {
     pub fn new(buffer: Buffer) -> Self {
         Self {
@@ -177,6 +192,23 @@ impl EditorState {
     /// or history.
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
+    }
+
+    /// Decide how to react to the backing file changing on disk.
+    /// `changed_on_disk` is the caller's comparison of the current
+    /// on-disk mtime against the mtime it last loaded or saved.
+    ///
+    /// Read-only buffers (Metro-served sources, the log file) never
+    /// reload, and dirty buffers are never clobbered -- only a clean
+    /// buffer whose file actually changed reloads.
+    pub fn external_edit_action(&self, changed_on_disk: bool) -> ExternalEdit {
+        if self.read_only || !changed_on_disk {
+            ExternalEdit::Ignore
+        } else if self.buffer.is_dirty() {
+            ExternalEdit::KeepDirty
+        } else {
+            ExternalEdit::Reload
+        }
     }
 
     /// Replace the backing buffer (e.g. after opening a new file). Clears
@@ -482,6 +514,36 @@ mod tests {
 
     fn state_from(s: &str) -> EditorState {
         EditorState::new(s.parse().unwrap())
+    }
+
+    #[test]
+    fn external_edit_ignored_when_file_unchanged() {
+        let st = state_from("hello");
+        assert_eq!(st.external_edit_action(false), ExternalEdit::Ignore);
+    }
+
+    #[test]
+    fn external_edit_reloads_clean_buffer() {
+        let st = state_from("hello");
+        assert!(!st.buffer.is_dirty());
+        assert_eq!(st.external_edit_action(true), ExternalEdit::Reload);
+    }
+
+    #[test]
+    fn external_edit_keeps_dirty_buffer() {
+        let mut st = state_from("hello");
+        st.insert_str("x");
+        assert!(st.buffer.is_dirty());
+        assert_eq!(st.external_edit_action(true), ExternalEdit::KeepDirty);
+    }
+
+    #[test]
+    fn external_edit_ignored_when_read_only() {
+        // Read-only buffers never reload even when the file changed --
+        // Metro sources and the log file must not be clobbered.
+        let mut st = state_from("hello");
+        st.set_read_only(true);
+        assert_eq!(st.external_edit_action(true), ExternalEdit::Ignore);
     }
 
     #[test]

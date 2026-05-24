@@ -24,7 +24,7 @@ use cdp_bridge::{ConnectionState, DebuggerBridge, DebuggerCommand, DebuggerEvent
 use console::{Console, LevelFilter};
 use debugger::breakpoints::BreakpointRegistry;
 use debugger::scripts::ScriptRegistry;
-use editor_core::{Buffer, CommandRegistry, EditorState};
+use editor_core::{Buffer, CommandRegistry, EditorState, ExternalEdit};
 use gpui::{
     actions, point, prelude::*, px, size, Application, Bounds, ClipboardItem, Context, FocusHandle,
     KeyBinding, KeyDownEvent, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance,
@@ -811,9 +811,6 @@ impl AtomioWindow {
     /// covers the root subtree -- but that's an acceptable v1
     /// limitation; revert-to-saved still works.
     fn check_for_external_buffer_edit(&mut self, cx: &mut Context<Self>) {
-        if self.state.is_read_only() {
-            return;
-        }
         let Some(path) = self.state.buffer.path().map(|p| p.to_path_buf()) else {
             return;
         };
@@ -823,26 +820,32 @@ impl AtomioWindow {
         let Ok(disk_mtime) = meta.modified() else {
             return;
         };
-        if Some(disk_mtime) == self.last_loaded_mtime {
-            return;
-        }
-        if self.state.buffer.is_dirty() {
-            self.status = format!("external edit on {} (kept your edits)", path.display()).into();
-            self.last_loaded_mtime = Some(disk_mtime);
-            cx.notify();
-            return;
-        }
-        match Buffer::open(&path) {
-            Ok(buf) => {
-                self.state.reload_buffer(buf);
+        let changed = Some(disk_mtime) != self.last_loaded_mtime;
+        // The reload-vs-keep-vs-ignore policy lives in editor_core so it
+        // can be unit-tested without a filesystem; this method only owns
+        // the IO (stat + reload) and the status nudges.
+        match self.state.external_edit_action(changed) {
+            ExternalEdit::Ignore => {}
+            ExternalEdit::KeepDirty => {
+                self.status =
+                    format!("external edit on {} (kept your edits)", path.display()).into();
                 self.last_loaded_mtime = Some(disk_mtime);
-                self.status = format!("reloaded {}", path.display()).into();
+                cx.notify();
             }
-            Err(e) => {
-                self.status = format!("reload failed: {e}").into();
+            ExternalEdit::Reload => {
+                match Buffer::open(&path) {
+                    Ok(buf) => {
+                        self.state.reload_buffer(buf);
+                        self.last_loaded_mtime = Some(disk_mtime);
+                        self.status = format!("reloaded {}", path.display()).into();
+                    }
+                    Err(e) => {
+                        self.status = format!("reload failed: {e}").into();
+                    }
+                }
+                cx.notify();
             }
         }
-        cx.notify();
     }
 
     fn on_save(&mut self, _: &SaveFile, _window: &mut Window, cx: &mut Context<Self>) {

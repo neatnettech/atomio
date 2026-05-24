@@ -20,4 +20,4 @@ pub mod state;
 pub use buffer::{Anchor, Buffer};
 pub use command::CommandRegistry;
 pub use selection::Selection;
-pub use state::EditorState;
+pub use state::{EditorState, ExternalEdit};
