@@ -11,7 +11,7 @@
 
 use gpui::{
     div, linear_color_stop, linear_gradient, prelude::*, px, rgb, svg, Context, FocusHandle,
-    Focusable, Render, SharedString, Window,
+    Focusable, FontWeight, Render, SharedString, Window,
 };
 use language::{HighlightKind, Language, Span};
 
@@ -2386,6 +2386,14 @@ impl Render for AtomioWindow {
             ConnectionState::Failed { .. } => theme::ERROR,
             ConnectionState::Disconnected => theme::TX_4,
         };
+        // Titlebar run-state chip: green Running when connected and live,
+        // amber Paused when stopped at a breakpoint, dim Idle otherwise.
+        let (run_label, run_color): (&'static str, u32) = match &self.connection {
+            ConnectionState::Connected { .. } if self.paused => ("Paused", theme::WARN),
+            ConnectionState::Connected { .. } => ("Running", theme::ACCENT),
+            _ => ("Idle", theme::TX_4),
+        };
+        let bp_label: SharedString = format!("{} bp", self.breakpoints.len()).into();
         // Metro connect prompt: a clickable pill shown when the
         // terminal scanner found a Metro banner and the bridge
         // isn't already on its way. Click runs the existing
@@ -2528,16 +2536,18 @@ impl Render for AtomioWindow {
             .bg(rgb(theme::BG_1))
             .text_color(rgb(theme::TX_1))
             .child(
+                // Titlebar: brand+version on the left (padded clear of the
+                // native macOS traffic lights at 14,12), the document
+                // context centered, and a run-state chip on the right.
+                // Spec mirrors `.titlebar` in theme.css (gradient #1a1f27 ->
+                // #14181f, 36px, bottom hairline).
                 div()
                     .h(px(36.0))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .px_4()
-                    // Spec: linear-gradient(180deg, #1a1f27 0%, #14181f 100%).
-                    // gpui angle: 0 = top -> increasing clockwise, so 180 =
-                    // bottom. We want the lighter shade at the top, so the
-                    // gradient line points down (angle 180) with TOP at 0%.
+                    .gap_3()
+                    .pl(px(82.0))
+                    .pr(px(10.0))
                     .bg(linear_gradient(
                         180.0,
                         linear_color_stop(rgb(theme::TITLEBAR_TOP), 0.0),
@@ -2547,13 +2557,43 @@ impl Render for AtomioWindow {
                     .border_color(rgb(theme::LINE_1))
                     .child(
                         div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(theme::FS_SM))
+                            .text_color(rgb(theme::TX_2))
+                            .child(title),
+                    )
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(theme::LINE_2)))
+                    .child(
+                        div()
+                            .flex_1()
                             .flex()
-                            .gap_2()
+                            .justify_center()
                             .items_center()
-                            .text_xs()
+                            .text_size(px(theme::FS_SM))
                             .text_color(rgb(theme::TX_3))
-                            .child(div().child(title))
-                            .child(div().text_color(rgb(theme::TX_4)).child(subtitle)),
+                            .child(subtitle),
+                    )
+                    .child(
+                        // `.chip` from theme.css: pill, bg-3, rounded, with a
+                        // leading status dot tinted by run state.
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(theme::R_LG))
+                            .bg(rgb(theme::BG_3))
+                            .text_size(px(theme::FS_XS))
+                            .text_color(rgb(run_color))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(run_color)),
+                            )
+                            .child(run_label),
                     ),
             )
             .child(
@@ -2619,6 +2659,7 @@ impl Render for AtomioWindow {
                             .children(
                                 dirty_marker.map(|m| div().text_color(rgb(theme::WARN)).child(m)),
                             )
+                            .child(div().text_color(rgb(theme::TX_4)).child(bp_label))
                             .child(div().child(cursor)),
                     ),
             )
