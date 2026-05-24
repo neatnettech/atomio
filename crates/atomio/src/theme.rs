@@ -69,3 +69,24 @@ pub const TRAFFIC_G: u32 = 0x28c941;
 // `linear-gradient(180deg, #1a1f27 0%, #14181f 100%)`.
 pub const TITLEBAR_TOP: u32 = 0x1a1f27;
 pub const TITLEBAR_BOT: u32 = 0x14181f;
+
+// ----- Radii (px) -----
+// Mirror of `--r-*` in theme.css. Use as `px(theme::R_MD)` so corner
+// rounding follows the spec instead of magic numbers.
+pub const R_SM: f32 = 4.0;
+pub const R_MD: f32 = 6.0;
+pub const R_LG: f32 = 10.0;
+pub const R_XL: f32 = 14.0;
+pub const R_WINDOW: f32 = 12.0;
+
+// ----- Type scale (px) -----
+// Mirror of `--fs-*` / `--code-*` in theme.css. UI text currently leans
+// on gpui's built-in size helpers; these land as the panes are retuned
+// to the exact spec sizes.
+pub const FS_XS: f32 = 10.5;
+pub const FS_SM: f32 = 11.5;
+pub const FS_MD: f32 = 12.5;
+pub const FS_LG: f32 = 13.5;
+pub const FS_XL: f32 = 15.0;
+pub const CODE_FS: f32 = 12.5;
+pub const CODE_LH: f32 = 20.0;
