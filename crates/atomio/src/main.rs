@@ -2717,11 +2717,10 @@ fn main() {
                         let fs_watcher = workspace
                             .as_ref()
                             .and_then(|w| WorkspaceWatcher::spawn(w.root()).ok());
-                        let initial_dock = if workspace.is_some() {
-                            DockPane::Files
-                        } else {
-                            DockPane::Console
-                        };
+                        // The file tree now lives in the persistent left
+                        // sidebar, so the dock opens on the console rather
+                        // than duplicating the tree.
+                        let initial_dock = DockPane::Console;
                         let initial_status: SharedString = match workspace.as_ref() {
                             Some(w) => {
                                 format!("reopened {} ({} files)", w.display_name(), w.files().len())

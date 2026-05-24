@@ -452,7 +452,6 @@ impl AtomioWindow {
     pub(crate) fn render_activity_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
         let active = self.dock;
         let items = [
-            DockPane::Files,
             DockPane::Debugger,
             DockPane::Network,
             DockPane::Simulator,
@@ -770,6 +769,23 @@ impl AtomioWindow {
             .border_color(rgb(theme::LINE_1))
             .child(header)
             .child(body)
+    }
+
+    /// Persistent file-tree sidebar (left rail, between the activity bar
+    /// and the editor). Mirrors the 240px `.tree` sidebar in the design.
+    /// Only shown when a project is open -- single-file mode has no tree.
+    /// `render_files_body` carries its own "project · N files" header.
+    pub(crate) fn render_file_sidebar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .w(px(240.0))
+            .flex()
+            .flex_col()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .bg(rgb(theme::BG_2))
+            .border_r_1()
+            .border_color(rgb(theme::LINE_1))
+            .child(self.render_files_body(cx))
     }
 
     /// Debugger pane body. v0.2 ships the step-control bar; variables +
@@ -2396,6 +2412,12 @@ impl Render for AtomioWindow {
                 ConnectionState::Connecting { .. } | ConnectionState::Connected { .. }
             );
 
+        // Persistent file-tree sidebar, shown only when a project is open.
+        let file_sidebar: Option<gpui::Div> = self
+            .workspace
+            .is_some()
+            .then(|| self.render_file_sidebar(cx));
+
         let palette_overlay: Option<gpui::Div> = self.palette_query.as_ref().map(|query| {
             let matches = self.commands.search(query);
             let selected = self.palette_selected;
@@ -2568,6 +2590,7 @@ impl Render for AtomioWindow {
                     .min_h(px(0.0))
                     .overflow_hidden()
                     .child(self.render_activity_bar(cx))
+                    .children(file_sidebar)
                     .child(self.render_editor_pane(line_views, gutter_width, cx))
                     .child(self.render_dock(cx)),
             )
