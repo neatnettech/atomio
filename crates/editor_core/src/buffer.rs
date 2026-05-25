@@ -32,6 +32,56 @@ use std::str::FromStr;
 
 use ropey::Rope;
 
+/// Shared read-only text queries over a rope. Both the live [`Buffer`]
+/// and the immutable [`BufferSnapshot`] delegate here so their line/col
+/// math can never drift apart. Kept private -- callers go through the
+/// `Buffer` / `BufferSnapshot` methods, which keeps `ropey` out of the
+/// crate's public surface.
+mod read {
+    use ropey::Rope;
+    use std::ops::Range;
+
+    pub(super) fn line_col(rope: &Rope, char_idx: usize) -> (usize, usize) {
+        let idx = char_idx.min(rope.len_chars());
+        let line = rope.char_to_line(idx);
+        let line_start = rope.line_to_char(line);
+        (line, idx - line_start)
+    }
+
+    pub(super) fn line_to_char(rope: &Rope, line: usize) -> usize {
+        let line = line.min(rope.len_lines().saturating_sub(1));
+        rope.line_to_char(line)
+    }
+
+    pub(super) fn line_len(rope: &Rope, line: usize) -> usize {
+        if line >= rope.len_lines() {
+            return 0;
+        }
+        let slice = rope.line(line);
+        let len = slice.len_chars();
+        // Ropey's `line()` includes the trailing '\n' (if any). Strip it so
+        // column math matches what a user perceives.
+        if len > 0 && slice.char(len - 1) == '\n' {
+            len - 1
+        } else {
+            len
+        }
+    }
+
+    pub(super) fn line_text(rope: &Rope, line: usize) -> String {
+        if line >= rope.len_lines() {
+            return String::new();
+        }
+        let len = line_len(rope, line);
+        let start = rope.line_to_char(line);
+        rope.slice(start..start + len).to_string()
+    }
+
+    pub(super) fn slice_to_string(rope: &Rope, range: Range<usize>) -> String {
+        rope.slice(range).to_string()
+    }
+}
+
 /// An opaque handle to a character position inside a [`Buffer`] that
 /// survives edits. Cheap to clone; ordering and hashing are stable so
 /// anchors can live in maps and sets. The underlying number is a
@@ -114,44 +164,24 @@ impl Buffer {
     /// Return the `(line, column)` pair for a character index.
     /// Both are zero-based. Column is measured in characters, not bytes.
     pub fn line_col(&self, char_idx: usize) -> (usize, usize) {
-        let idx = char_idx.min(self.rope.len_chars());
-        let line = self.rope.char_to_line(idx);
-        let line_start = self.rope.line_to_char(line);
-        (line, idx - line_start)
+        read::line_col(&self.rope, char_idx)
     }
 
     /// Return the character index at the start of `line`.
     pub fn line_to_char(&self, line: usize) -> usize {
-        let line = line.min(self.rope.len_lines().saturating_sub(1));
-        self.rope.line_to_char(line)
+        read::line_to_char(&self.rope, line)
     }
 
     /// Length of a given line in characters, excluding the trailing newline.
     pub fn line_len(&self, line: usize) -> usize {
-        if line >= self.rope.len_lines() {
-            return 0;
-        }
-        let slice = self.rope.line(line);
-        let len = slice.len_chars();
-        // Ropey's `line()` includes the trailing '\n' (if any). Strip it so
-        // column math matches what a user perceives.
-        if len > 0 && slice.char(len - 1) == '\n' {
-            len - 1
-        } else {
-            len
-        }
+        read::line_len(&self.rope, line)
     }
 
     /// Return the text of `line` as an owned `String`, excluding any
     /// trailing newline. Out-of-range lines return an empty string so the
     /// UI can iterate `0..len_lines()` without bounds-checking every tick.
     pub fn line_text(&self, line: usize) -> String {
-        if line >= self.rope.len_lines() {
-            return String::new();
-        }
-        let len = self.line_len(line);
-        let start = self.rope.line_to_char(line);
-        self.rope.slice(start..start + len).to_string()
+        read::line_text(&self.rope, line)
     }
 
     pub fn insert(&mut self, char_idx: usize, text: &str) {
@@ -175,7 +205,20 @@ impl Buffer {
     /// Read a character range as an owned `String`. Used by the undo stack
     /// to capture what was deleted before removing it.
     pub fn slice_to_string(&self, range: std::ops::Range<usize>) -> String {
-        self.rope.slice(range).to_string()
+        read::slice_to_string(&self.rope, range)
+    }
+
+    /// Take a cheap, immutable snapshot of the buffer's text + path for
+    /// reading on a background thread (syntax parse, find-in-project,
+    /// async format). Cloning the rope is O(log n) -- it shares chunks --
+    /// so this is cheap to hand off. Anchors are intentionally not
+    /// carried: they're mutable per-instance state owned by the live
+    /// buffer, meaningless on a frozen copy.
+    pub fn snapshot(&self) -> BufferSnapshot {
+        BufferSnapshot {
+            rope: self.rope.clone(),
+            path: self.path.clone(),
+        }
     }
 
     // --- anchors ------------------------------------------------------------
@@ -247,6 +290,69 @@ impl Buffer {
                 *pos = range.start;
             }
         }
+    }
+}
+
+/// An immutable, cheap-to-clone, `Send + Sync` view of a [`Buffer`]'s
+/// text at the moment [`Buffer::snapshot`] was called. Hand it to a
+/// background task (syntax parsing, find-in-project, async format)
+/// without holding the live buffer: subsequent edits to the buffer do
+/// not affect an existing snapshot.
+///
+/// Exposes the same read-only text queries as [`Buffer`] (delegating to
+/// the same shared logic) but none of its mutation or anchor API --
+/// anchors are per-instance state on the live buffer and don't travel.
+#[derive(Debug, Clone)]
+pub struct BufferSnapshot {
+    rope: Rope,
+    path: Option<PathBuf>,
+}
+
+impl BufferSnapshot {
+    /// Path of the buffer this snapshot was taken from, if any.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    /// `(line, column)` for a character index; both zero-based, column
+    /// in characters. See [`Buffer::line_col`].
+    pub fn line_col(&self, char_idx: usize) -> (usize, usize) {
+        read::line_col(&self.rope, char_idx)
+    }
+
+    /// Character index at the start of `line`. See [`Buffer::line_to_char`].
+    pub fn line_to_char(&self, line: usize) -> usize {
+        read::line_to_char(&self.rope, line)
+    }
+
+    /// Line length in characters, excluding the trailing newline.
+    pub fn line_len(&self, line: usize) -> usize {
+        read::line_len(&self.rope, line)
+    }
+
+    /// Text of `line`, excluding any trailing newline; empty for
+    /// out-of-range lines. See [`Buffer::line_text`].
+    pub fn line_text(&self, line: usize) -> String {
+        read::line_text(&self.rope, line)
+    }
+
+    /// Read a character range as an owned `String`.
+    pub fn slice_to_string(&self, range: std::ops::Range<usize>) -> String {
+        read::slice_to_string(&self.rope, range)
+    }
+}
+
+impl fmt::Display for BufferSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.rope)
     }
 }
 
@@ -523,5 +629,69 @@ mod tests {
         // original is unaffected.
         assert_eq!(copy.anchor_position(a), Some(5));
         assert_eq!(b.anchor_position(a), Some(3));
+    }
+
+    // ------- snapshots ------------------------------------------------------
+
+    #[test]
+    fn snapshot_does_not_see_later_edits() {
+        let mut b: Buffer = "hello".parse().unwrap();
+        let snap = b.snapshot();
+        b.insert(5, ", atomio");
+        // The snapshot is frozen at the moment it was taken.
+        assert_eq!(snap.to_string(), "hello");
+        assert_eq!(snap.len_chars(), 5);
+        // The live buffer moved on.
+        assert_eq!(b.to_string(), "hello, atomio");
+    }
+
+    #[test]
+    fn live_buffer_accepts_edits_after_snapshot() {
+        let mut b: Buffer = "abc".parse().unwrap();
+        let _snap = b.snapshot();
+        b.insert(3, "def");
+        b.remove(0..1);
+        assert_eq!(b.to_string(), "bcdef");
+    }
+
+    #[test]
+    fn snapshot_mirrors_buffer_reads() {
+        let b: Buffer = "one\ntwo\nthree".parse().unwrap();
+        let snap = b.snapshot();
+        assert_eq!(snap.len_chars(), b.len_chars());
+        assert_eq!(snap.len_lines(), b.len_lines());
+        assert_eq!(snap.line_col(8), b.line_col(8));
+        assert_eq!(snap.line_to_char(2), b.line_to_char(2));
+        assert_eq!(snap.line_len(2), b.line_len(2));
+        assert_eq!(snap.line_text(1), b.line_text(1));
+        assert_eq!(snap.slice_to_string(0..3), b.slice_to_string(0..3));
+    }
+
+    #[test]
+    fn snapshot_carries_path_but_not_anchors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "data").unwrap();
+        let mut b = Buffer::open(&path).unwrap();
+        b.insert_anchor(2);
+        let snap = b.snapshot();
+        assert_eq!(snap.path(), Some(path.as_path()));
+        // The live buffer keeps its anchor; the snapshot carries none.
+        assert_eq!(b.anchor_count(), 1);
+    }
+
+    #[test]
+    fn snapshot_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<BufferSnapshot>();
+    }
+
+    #[test]
+    fn snapshot_clone_is_independent_value() {
+        let b: Buffer = "shared".parse().unwrap();
+        let s1 = b.snapshot();
+        let s2 = s1.clone();
+        assert_eq!(s1.to_string(), s2.to_string());
+        assert_eq!(s2.to_string(), "shared");
     }
 }
