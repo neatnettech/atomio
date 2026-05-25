@@ -460,9 +460,9 @@ impl AtomioWindow {
         let buffer = &self.state.buffer;
         let (cursor_line, cursor_col) = self.state.cursor_line_col();
         let line_count = buffer.len_lines().max(1);
-        let sel = &self.state.selection;
-        let sel_range = sel.range();
-        let sel_active = !sel.is_caret();
+        // Selection is anchor-backed now; resolve through EditorState.
+        let sel_range = self.state.selection_range();
+        let sel_active = !self.state.is_caret();
 
         // Run the syntax highlighter once per render when we recognise
         // the file's language by extension. Full-text reparse per render

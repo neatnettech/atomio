@@ -1,61 +1,40 @@
-//! Cursor + selection primitives.
+//! Cursor + selection primitive.
 //!
-//! A [`Selection`] is a pair of character indices into a buffer: an anchor
-//! (where the selection started) and a head (where the caret currently is).
-//! When the two are equal the selection is a caret with no highlighted
-//! range. Multi-cursor support lives above this type in `EditorState` and
-//! will be added post-v0.0.
+//! A [`Selection`] is a pair of [`Anchor`]s into a buffer: an `anchor`
+//! (where the selection started) and a `head` (where the caret is). When
+//! the two resolve to the same character position it's a caret with no
+//! highlighted range.
+//!
+//! Storing anchors rather than raw offsets means the cursor survives
+//! edits that land elsewhere in the buffer -- a debugger frame jump or an
+//! async reformat that shifts text above the caret no longer leaves the
+//! selection pointing at a stale offset, because the buffer re-maps every
+//! anchor on each insert/remove.
+//!
+//! The anchors are owned by the [`crate::Buffer`];
+//! [`crate::state::EditorState`] manages their lifecycle (allocating and
+//! freeing them as the selection moves) and resolves them to character
+//! offsets on demand. This type is just the pair -- it has no position
+//! logic of its own, since resolving an anchor requires the buffer.
 
-/// A single cursor + selection. `head == anchor` means a caret with no selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+use crate::Anchor;
+
+/// A single cursor + selection, stored as two buffer anchors. Resolution
+/// (`is_caret`, range, line/col) lives on [`crate::state::EditorState`]
+/// because it needs the owning buffer to turn anchors into offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
-    pub anchor: usize,
-    pub head: usize,
+    /// The fixed end -- where the selection was anchored.
+    pub anchor: Anchor,
+    /// The moving end -- where the caret currently is.
+    pub head: Anchor,
 }
 
 impl Selection {
-    pub fn caret(pos: usize) -> Self {
-        Self {
-            anchor: pos,
-            head: pos,
-        }
-    }
-
-    pub fn is_caret(&self) -> bool {
-        self.anchor == self.head
-    }
-
-    /// Lower bound of the selected range (inclusive).
-    pub fn start(&self) -> usize {
-        self.anchor.min(self.head)
-    }
-
-    /// Upper bound of the selected range (exclusive).
-    pub fn end(&self) -> usize {
-        self.anchor.max(self.head)
-    }
-
-    pub fn range(&self) -> std::ops::Range<usize> {
-        self.start()..self.end()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn caret_has_zero_range() {
-        let s = Selection::caret(7);
-        assert!(s.is_caret());
-        assert_eq!(s.range(), 7..7);
-    }
-
-    #[test]
-    fn range_is_order_insensitive() {
-        let forward = Selection { anchor: 2, head: 5 };
-        let backward = Selection { anchor: 5, head: 2 };
-        assert_eq!(forward.range(), 2..5);
-        assert_eq!(backward.range(), 2..5);
+    /// Pair two anchors into a selection. Callers allocate the anchors
+    /// from the buffer first; [`crate::state::EditorState`] is the normal
+    /// owner and keeps them in sync.
+    pub fn new(anchor: Anchor, head: Anchor) -> Self {
+        Self { anchor, head }
     }
 }

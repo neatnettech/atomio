@@ -33,17 +33,20 @@ enum Edit {
 }
 
 impl Edit {
-    fn apply(&self, buffer: &mut Buffer, selection: &mut Selection) {
+    /// Apply the edit to the buffer. The caret is *not* set here: the
+    /// selection is anchor-backed, so the buffer's own insert/remove
+    /// anchor shifts reposition it (right-bias pushes a caret at the
+    /// insertion point past the new text; a removal pulls a caret inside
+    /// it back to the start). Callers that need a specific caret (undo)
+    /// place it explicitly afterwards.
+    fn apply(&self, buffer: &mut Buffer) {
         match self {
             Edit::Insert { at, text } => {
                 buffer.insert(*at, text);
-                let head = at + text.chars().count();
-                *selection = Selection::caret(head);
             }
             Edit::Remove { at, text } => {
                 let end = at + text.chars().count();
                 buffer.remove(*at..end);
-                *selection = Selection::caret(*at);
             }
         }
     }
@@ -100,16 +103,18 @@ impl Edit {
 /// wherever the inverse of the earliest edit happens to leave them.
 #[derive(Debug, Clone)]
 struct UndoGroup {
-    /// Selection before the group's first edit ran. `undo` restores
-    /// this so a delete-forward run from caret 0 ends at caret 0
-    /// rather than 1 (where the last applied `Insert(0, ...)` inverse
-    /// would otherwise leave the cursor).
-    pre_selection: Selection,
+    /// Caret state `(anchor_char, head_char)` resolved to offsets from
+    /// before the group's first edit ran. `undo` restores this so a
+    /// delete-forward run from caret 0 ends at caret 0 rather than 1.
+    /// Stored as offsets, not a [`Selection`]: the selection's anchors
+    /// move with every edit, so a stored `Selection` would resolve to
+    /// the current caret, not the pre-edit one.
+    pre_selection: (usize, usize),
     edits: Vec<Edit>,
 }
 
 /// A buffer plus the state needed to edit it interactively.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EditorState {
     pub buffer: Buffer,
     pub selection: Selection,
@@ -142,16 +147,80 @@ pub enum ExternalEdit {
     Reload,
 }
 
+/// Seat a fresh caret (two coincident anchors) into `buffer` at `at`.
+/// Used when binding a selection to a buffer that has no anchors for it
+/// yet: `EditorState::new` / `replace_buffer` / `reload_buffer`.
+fn alloc_caret(buffer: &mut Buffer, at: usize) -> Selection {
+    let anchor = buffer.insert_anchor(at);
+    let head = buffer.insert_anchor(at);
+    Selection::new(anchor, head)
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self::new(Buffer::new())
+    }
+}
+
 impl EditorState {
     pub fn new(buffer: Buffer) -> Self {
+        let mut buffer = buffer;
+        let selection = alloc_caret(&mut buffer, 0);
         Self {
             buffer,
-            selection: Selection::caret(0),
+            selection,
             undo: Vec::new(),
             redo: Vec::new(),
             read_only: false,
             break_group: true,
         }
+    }
+
+    // --- selection resolution + lifecycle -----------------------------------
+
+    /// Current character offset of the selection's anchor (fixed end).
+    /// Falls back to 0 if the anchor somehow went missing -- it never
+    /// should, since the lifecycle keeps both anchors live.
+    fn anchor_char(&self) -> usize {
+        self.buffer
+            .anchor_position(self.selection.anchor)
+            .unwrap_or(0)
+    }
+
+    /// Current character offset of the caret (moving end).
+    fn head_char(&self) -> usize {
+        self.buffer
+            .anchor_position(self.selection.head)
+            .unwrap_or(0)
+    }
+
+    /// Whether the selection is a bare caret (no highlighted range).
+    pub fn is_caret(&self) -> bool {
+        self.anchor_char() == self.head_char()
+    }
+
+    /// The selected character range `[start, end)`, order-normalised.
+    /// Empty (`start == end`) when the selection is a caret.
+    pub fn selection_range(&self) -> std::ops::Range<usize> {
+        let a = self.anchor_char();
+        let h = self.head_char();
+        a.min(h)..a.max(h)
+    }
+
+    /// Repoint the selection to `(anchor_at, head_at)`, freeing the old
+    /// anchors and allocating fresh ones. The single choke point for
+    /// every selection move so the buffer's anchor map never leaks.
+    fn place(&mut self, anchor_at: usize, head_at: usize) {
+        self.buffer.remove_anchor(self.selection.anchor);
+        self.buffer.remove_anchor(self.selection.head);
+        let anchor = self.buffer.insert_anchor(anchor_at);
+        let head = self.buffer.insert_anchor(head_at);
+        self.selection = Selection::new(anchor, head);
+    }
+
+    /// Collapse the selection to a caret at `at`.
+    fn place_caret(&mut self, at: usize) {
+        self.place(at, at);
     }
 
     /// Append `edit` to the current undo group when it continues a
@@ -164,7 +233,7 @@ impl EditorState {
     /// applied. It's stored on the group's first edit so undo can
     /// restore it; subsequent merges keep the original pre-selection
     /// because that's where the user actually started the run.
-    fn push_edit(&mut self, edit: Edit, pre_selection: Selection) {
+    fn push_edit(&mut self, edit: Edit, pre_selection: (usize, usize)) {
         let merged = !self.break_group
             && self
                 .undo
@@ -216,8 +285,10 @@ impl EditorState {
     /// `read_only` carries through `replace_buffer` (per-buffer flag must
     /// be set explicitly).
     pub fn replace_buffer(&mut self, buffer: Buffer) {
+        let mut buffer = buffer;
+        // The incoming buffer has no anchors -- seat a fresh caret in it.
+        self.selection = alloc_caret(&mut buffer, 0);
         self.buffer = buffer;
-        self.selection = Selection::caret(0);
         self.undo.clear();
         self.redo.clear();
         self.break_group = true;
@@ -233,7 +304,10 @@ impl EditorState {
     /// timeline -- old inverses no longer match the buffer. The
     /// `read_only` flag is preserved.
     pub fn reload_buffer(&mut self, buffer: Buffer) {
+        // Resolve the caret on the OLD buffer before we swap it out.
         let (line, col) = self.cursor_line_col();
+        let mut buffer = buffer;
+        self.selection = alloc_caret(&mut buffer, 0);
         self.buffer = buffer;
         self.undo.clear();
         self.redo.clear();
@@ -241,7 +315,6 @@ impl EditorState {
         // Reuse the existing clamp logic so a line or column past the
         // new buffer's end snaps to the closest valid position rather
         // than panicking.
-        self.selection = Selection::caret(0);
         self.move_cursor_to(line, col);
     }
 
@@ -251,13 +324,13 @@ impl EditorState {
             return;
         }
         self.delete_selection();
-        let pre = self.selection;
-        let at = self.selection.head;
+        let pre = (self.anchor_char(), self.head_char());
+        let at = self.head_char();
         let edit = Edit::Insert {
             at,
             text: text.to_string(),
         };
-        edit.apply(&mut self.buffer, &mut self.selection);
+        edit.apply(&mut self.buffer);
         self.push_edit(edit, pre);
     }
 
@@ -267,19 +340,19 @@ impl EditorState {
         if self.read_only {
             return;
         }
-        if !self.selection.is_caret() {
+        if !self.is_caret() {
             self.delete_selection();
             return;
         }
-        let head = self.selection.head;
+        let head = self.head_char();
         if head == 0 {
             return;
         }
-        let pre = self.selection;
+        let pre = (head, head);
         let at = head - 1;
         let removed = self.buffer.slice_to_string(at..head);
         let edit = Edit::Remove { at, text: removed };
-        edit.apply(&mut self.buffer, &mut self.selection);
+        edit.apply(&mut self.buffer);
         self.push_edit(edit, pre);
     }
 
@@ -288,31 +361,31 @@ impl EditorState {
         if self.read_only {
             return;
         }
-        if !self.selection.is_caret() {
+        if !self.is_caret() {
             self.delete_selection();
             return;
         }
-        let head = self.selection.head;
+        let head = self.head_char();
         if head >= self.buffer.len_chars() {
             return;
         }
-        let pre = self.selection;
+        let pre = (head, head);
         let removed = self.buffer.slice_to_string(head..head + 1);
         let edit = Edit::Remove {
             at: head,
             text: removed,
         };
-        edit.apply(&mut self.buffer, &mut self.selection);
+        edit.apply(&mut self.buffer);
         self.push_edit(edit, pre);
     }
 
     /// Return the currently selected text, or `None` if the selection is a
     /// caret. Used by the UI layer for copy / cut.
     pub fn selected_text(&self) -> Option<String> {
-        if self.selection.is_caret() {
+        if self.is_caret() {
             None
         } else {
-            Some(self.buffer.slice_to_string(self.selection.range()))
+            Some(self.buffer.slice_to_string(self.selection_range()))
         }
     }
 
@@ -328,17 +401,17 @@ impl EditorState {
     }
 
     fn delete_selection(&mut self) {
-        if self.read_only || self.selection.is_caret() {
+        if self.read_only || self.is_caret() {
             return;
         }
-        let pre = self.selection;
-        let range = self.selection.range();
+        let pre = (self.anchor_char(), self.head_char());
+        let range = self.selection_range();
         let removed = self.buffer.slice_to_string(range.clone());
         let edit = Edit::Remove {
             at: range.start,
             text: removed,
         };
-        edit.apply(&mut self.buffer, &mut self.selection);
+        edit.apply(&mut self.buffer);
         self.push_edit(edit, pre);
     }
 
@@ -350,23 +423,25 @@ impl EditorState {
     fn set_head(&mut self, new_head: usize, extend: bool) {
         let new_head = new_head.min(self.buffer.len_chars());
         if extend {
-            self.selection.head = new_head;
+            // Keep the anchor where it is, move only the caret.
+            let anchor_at = self.anchor_char();
+            self.place(anchor_at, new_head);
         } else {
-            self.selection = Selection::caret(new_head);
+            self.place_caret(new_head);
         }
         self.break_group = true;
     }
 
     fn head_line_left(&self) -> usize {
-        self.selection.head.saturating_sub(1)
+        self.head_char().saturating_sub(1)
     }
 
     fn head_line_right(&self) -> usize {
-        self.selection.head + 1
+        self.head_char() + 1
     }
 
     fn head_line_up(&self) -> usize {
-        let (line, col) = self.buffer.line_col(self.selection.head);
+        let (line, col) = self.buffer.line_col(self.head_char());
         if line == 0 {
             return 0;
         }
@@ -377,7 +452,7 @@ impl EditorState {
     }
 
     fn head_line_down(&self) -> usize {
-        let (line, col) = self.buffer.line_col(self.selection.head);
+        let (line, col) = self.buffer.line_col(self.head_char());
         let last_line = self.buffer.len_lines().saturating_sub(1);
         if line >= last_line {
             return self.buffer.len_chars();
@@ -389,12 +464,12 @@ impl EditorState {
     }
 
     fn head_line_start(&self) -> usize {
-        let (line, _) = self.buffer.line_col(self.selection.head);
+        let (line, _) = self.buffer.line_col(self.head_char());
         self.buffer.line_to_char(line)
     }
 
     fn head_line_end(&self) -> usize {
-        let (line, _) = self.buffer.line_col(self.selection.head);
+        let (line, _) = self.buffer.line_col(self.head_char());
         self.buffer.line_to_char(line) + self.buffer.line_len(line)
     }
 
@@ -464,10 +539,7 @@ impl EditorState {
 
     /// Select the entire buffer.
     pub fn select_all(&mut self) {
-        self.selection = Selection {
-            anchor: 0,
-            head: self.buffer.len_chars(),
-        };
+        self.place(0, self.buffer.len_chars());
         self.break_group = true;
     }
 
@@ -482,9 +554,10 @@ impl EditorState {
         }
         let Some(group) = self.undo.pop() else { return };
         for edit in group.edits.iter().rev() {
-            edit.invert().apply(&mut self.buffer, &mut self.selection);
+            edit.invert().apply(&mut self.buffer);
         }
-        self.selection = group.pre_selection;
+        let (anchor_at, head_at) = group.pre_selection;
+        self.place(anchor_at, head_at);
         self.redo.push(group);
         self.break_group = true;
     }
@@ -496,7 +569,7 @@ impl EditorState {
         }
         let Some(group) = self.redo.pop() else { return };
         for edit in group.edits.iter() {
-            edit.apply(&mut self.buffer, &mut self.selection);
+            edit.apply(&mut self.buffer);
         }
         self.undo.push(group);
         self.break_group = true;
@@ -504,7 +577,7 @@ impl EditorState {
 
     /// `(line, column)` for the current caret, zero-based.
     pub fn cursor_line_col(&self) -> (usize, usize) {
-        self.buffer.line_col(self.selection.head)
+        self.buffer.line_col(self.head_char())
     }
 }
 
@@ -551,7 +624,7 @@ mod tests {
         let mut st = state_from("");
         st.insert_str("hi");
         assert_eq!(st.buffer.to_string(), "hi");
-        assert_eq!(st.selection.head, 2);
+        assert_eq!(st.head_char(), 2);
     }
 
     #[test]
@@ -560,7 +633,7 @@ mod tests {
         st.insert_str("hello");
         st.backspace();
         assert_eq!(st.buffer.to_string(), "hell");
-        assert_eq!(st.selection.head, 4);
+        assert_eq!(st.head_char(), 4);
     }
 
     #[test]
@@ -568,7 +641,7 @@ mod tests {
         let mut st = state_from("abc");
         st.backspace();
         assert_eq!(st.buffer.to_string(), "abc");
-        assert_eq!(st.selection.head, 0);
+        assert_eq!(st.head_char(), 0);
     }
 
     #[test]
@@ -577,10 +650,10 @@ mod tests {
         st.insert_str("hi");
         st.undo();
         assert_eq!(st.buffer.to_string(), "");
-        assert_eq!(st.selection.head, 0);
+        assert_eq!(st.head_char(), 0);
         st.redo();
         assert_eq!(st.buffer.to_string(), "hi");
-        assert_eq!(st.selection.head, 2);
+        assert_eq!(st.head_char(), 2);
     }
 
     #[test]
@@ -591,7 +664,7 @@ mod tests {
         assert_eq!(st.buffer.to_string(), "hell");
         st.undo();
         assert_eq!(st.buffer.to_string(), "hello");
-        assert_eq!(st.selection.head, 5);
+        assert_eq!(st.head_char(), 5);
         st.redo();
         assert_eq!(st.buffer.to_string(), "hell");
     }
@@ -611,13 +684,13 @@ mod tests {
     fn arrow_move_clamps() {
         let mut st = state_from("abc");
         st.move_left();
-        assert_eq!(st.selection.head, 0);
+        assert_eq!(st.head_char(), 0);
         st.move_right();
         st.move_right();
         st.move_right();
         st.move_right();
         st.move_right();
-        assert_eq!(st.selection.head, 3); // clamped to len
+        assert_eq!(st.head_char(), 3); // clamped to len
     }
 
     #[test]
@@ -653,21 +726,21 @@ mod tests {
         let mut st = state_from("hello");
         st.move_right_extending();
         st.move_right_extending();
-        assert_eq!(st.selection.anchor, 0);
-        assert_eq!(st.selection.head, 2);
+        assert_eq!(st.anchor_char(), 0);
+        assert_eq!(st.head_char(), 2);
         st.move_left_extending();
-        assert_eq!(st.selection.head, 1);
+        assert_eq!(st.head_char(), 1);
         st.move_right(); // non-extending collapses
-        assert!(st.selection.is_caret());
-        assert_eq!(st.selection.head, 2);
+        assert!(st.is_caret());
+        assert_eq!(st.head_char(), 2);
     }
 
     #[test]
     fn select_all_spans_buffer() {
         let mut st = state_from("abc\ndef");
         st.select_all();
-        assert_eq!(st.selection.anchor, 0);
-        assert_eq!(st.selection.head, 7);
+        assert_eq!(st.anchor_char(), 0);
+        assert_eq!(st.head_char(), 7);
     }
 
     #[test]
@@ -688,7 +761,7 @@ mod tests {
         let mut st = state_from("abc\ndefgh\nij");
         st.move_cursor_to(1, 3);
         assert_eq!(st.cursor_line_col(), (1, 3));
-        assert!(st.selection.is_caret());
+        assert!(st.is_caret());
     }
 
     #[test]
@@ -710,9 +783,9 @@ mod tests {
         let mut st = state_from("abc\ndef");
         st.move_right_extending();
         st.move_right_extending();
-        assert!(!st.selection.is_caret());
+        assert!(!st.is_caret());
         st.move_cursor_to(1, 1);
-        assert!(st.selection.is_caret());
+        assert!(st.is_caret());
         assert_eq!(st.cursor_line_col(), (1, 1));
     }
 
@@ -723,8 +796,8 @@ mod tests {
             st.move_right();
         }
         st.move_line_start_extending();
-        assert_eq!(st.selection.anchor, 4);
-        assert_eq!(st.selection.head, 0);
+        assert_eq!(st.anchor_char(), 4);
+        assert_eq!(st.head_char(), 0);
     }
 
     #[test]
@@ -741,8 +814,8 @@ mod tests {
             st.buffer.slice_to_string(0..st.buffer.len_chars()),
             " world"
         );
-        assert!(st.selection.is_caret());
-        assert_eq!(st.selection.head, 0);
+        assert!(st.is_caret());
+        assert_eq!(st.head_char(), 0);
         st.undo();
         assert_eq!(
             st.buffer.slice_to_string(0..st.buffer.len_chars()),
@@ -805,10 +878,10 @@ mod tests {
     #[test]
     fn typing_over_selection_replaces_it() {
         let mut st = state_from("hello world");
-        st.selection = Selection { anchor: 0, head: 5 };
+        st.place(0, 5);
         st.insert_str("howdy");
         assert_eq!(st.buffer.to_string(), "howdy world");
-        assert_eq!(st.selection.head, 5);
+        assert_eq!(st.head_char(), 5);
     }
 
     // ------- undo grouping -------
@@ -825,7 +898,7 @@ mod tests {
         assert_eq!(st.buffer.to_string(), "hello");
         st.undo();
         assert_eq!(st.buffer.to_string(), "");
-        assert_eq!(st.selection.head, 0);
+        assert_eq!(st.head_char(), 0);
     }
 
     #[test]
@@ -838,7 +911,7 @@ mod tests {
         assert_eq!(st.buffer.to_string(), "he");
         st.undo();
         assert_eq!(st.buffer.to_string(), "hello");
-        assert_eq!(st.selection.head, 5);
+        assert_eq!(st.head_char(), 5);
     }
 
     #[test]
@@ -851,7 +924,7 @@ mod tests {
         assert_eq!(st.buffer.to_string(), "lo");
         st.undo();
         assert_eq!(st.buffer.to_string(), "hello");
-        assert_eq!(st.selection.head, 0);
+        assert_eq!(st.head_char(), 0);
     }
 
     #[test]
@@ -1013,5 +1086,63 @@ mod tests {
         assert_eq!(st.buffer.to_string(), "xynew");
         st.undo();
         assert_eq!(st.buffer.to_string(), "new");
+    }
+
+    // ------- anchor-backed selection ----------------------------------------
+
+    #[test]
+    fn selection_range_is_order_insensitive() {
+        let mut st = state_from("abcdef");
+        st.move_cursor_to(0, 2);
+        for _ in 0..3 {
+            st.move_right_extending(); // forward selection 2..5
+        }
+        assert_eq!(st.selection_range(), 2..5);
+        assert!(!st.is_caret());
+        // A backward selection resolves to the same normalised range.
+        st.move_cursor_to(0, 5);
+        for _ in 0..3 {
+            st.move_left_extending(); // anchor 5, head 2
+        }
+        assert_eq!(st.anchor_char(), 5);
+        assert_eq!(st.head_char(), 2);
+        assert_eq!(st.selection_range(), 2..5);
+    }
+
+    #[test]
+    fn caret_survives_edit_before_it() {
+        // The point of anchor-backed selections: an edit that lands
+        // before the caret (an async reformat, a debugger-driven buffer
+        // change) shifts the caret with it rather than leaving it on a
+        // stale offset.
+        let mut st = state_from("hello world");
+        st.move_cursor_to(0, 6); // on the 'w' of "world"
+        assert_eq!(st.head_char(), 6);
+        // Simulate an external edit inserting before the caret.
+        st.buffer.insert(0, ">>> ");
+        assert_eq!(st.head_char(), 10); // tracked the 4 inserted chars
+        assert_eq!(st.cursor_line_col(), (0, 10));
+    }
+
+    #[test]
+    fn caret_unaffected_by_edit_after_it() {
+        let mut st = state_from("hello");
+        st.move_cursor_to(0, 2);
+        st.buffer.insert(5, "!!!"); // insert past the caret
+        assert_eq!(st.head_char(), 2); // caret stays put
+    }
+
+    #[test]
+    fn selection_survives_edit_before_it() {
+        let mut st = state_from("abcdefg");
+        st.move_cursor_to(0, 2);
+        for _ in 0..3 {
+            st.move_right_extending(); // select "cde" (2..5)
+        }
+        assert_eq!(st.selection_range(), 2..5);
+        // An external insert before the selection shifts both ends.
+        st.buffer.insert(0, "XX");
+        assert_eq!(st.selection_range(), 4..7);
+        assert_eq!(st.selected_text(), Some("cde".to_string()));
     }
 }
