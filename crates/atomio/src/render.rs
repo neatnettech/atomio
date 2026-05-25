@@ -10,7 +10,7 @@
 //! widen their visibility.
 
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, svg, Context, FocusHandle,
+    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, svg, Context, FocusHandle,
     Focusable, FontWeight, Render, SharedString, Window,
 };
 use language::{HighlightKind, Language, Span};
@@ -57,6 +57,32 @@ pub(crate) fn highlight_color(kind: HighlightKind) -> u32 {
 }
 
 pub(crate) const DEFAULT_FG: u32 = theme::SX_PL;
+
+/// Small colored two-glyph file-type badge for the file tree, mirroring
+/// the design's `FileIcon`: a language-tinted rounded square with a 2-char
+/// label. Unknown extensions get a dim dot. `ext` is the lowercase
+/// extension without the dot.
+fn file_badge(ext: &str) -> gpui::Div {
+    // (label, fg, bg-with-alpha) per the design's FileIcon map.
+    let (label, fg, bg): (&str, u32, u32) = match ext {
+        "ts" | "tsx" => ("TS", 0x6cb3ff, 0x6cb3ff26),
+        "js" | "jsx" | "mjs" | "cjs" => ("JS", 0xffb454, 0xffb45426),
+        "json" => ("{}", 0x9bd87f, 0x9bd87f21),
+        "md" | "mdx" => ("MD", 0xff8a8a, 0xff8a8a21),
+        _ => ("·", 0x7a8290, 0x7a829021),
+    };
+    div()
+        .w(px(14.0))
+        .h(px(14.0))
+        .rounded(px(3.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(bg))
+        .text_color(rgb(fg))
+        .text_size(px(7.5))
+        .child(label)
+}
 
 /// JS keywords/operators we don't want as inline-value targets.
 pub(crate) const JS_KEYWORDS: &[&str] = &[
@@ -2024,6 +2050,15 @@ impl AtomioWindow {
                 ws.files().len()
             ));
 
+        // Workspace-relative path of the open file, for the active-row
+        // highlight (and modified marker when it has unsaved edits).
+        let open_rel = self
+            .state
+            .buffer
+            .path()
+            .and_then(|p| p.strip_prefix(ws.root()).ok())
+            .map(|p| p.to_path_buf());
+
         let mut list = div()
             .id(SharedString::from("file-tree-scroll"))
             .flex_1()
@@ -2048,46 +2083,94 @@ impl AtomioWindow {
             if is_dir && !is_open {
                 collapsed_until_depth = Some(depth);
             }
-            let arrow = if !is_dir {
-                "  "
-            } else if is_open {
-                "▾ "
-            } else {
-                "▸ "
-            };
             let name = rel
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| rel.to_string_lossy().into_owned());
-            let (fg, glyph) = match entry.kind {
-                FileKind::Directory => (theme::TX_2, "▢"),
-                FileKind::File => (theme::TX_2, "·"),
-                FileKind::Symlink => (theme::INFO, "↪"),
+            let chevron = if !is_dir {
+                ""
+            } else if is_open {
+                "▾"
+            } else {
+                "▸"
+            };
+            // Folder reuses the activity-bar files glyph; a file gets a
+            // language-tinted badge.
+            let icon = if is_dir {
+                svg()
+                    .path("icons/files.svg")
+                    .size(px(14.0))
+                    .text_color(rgb(theme::TX_4))
+                    .into_any_element()
+            } else {
+                let ext = rel
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                file_badge(&ext).into_any_element()
+            };
+            let is_active = !is_dir && open_rel.as_deref() == Some(rel.as_path());
+            let is_modified = is_active && self.state.buffer.is_dirty();
+            let name_color = if is_active {
+                theme::TX_1
+            } else if is_modified {
+                theme::WARN
+            } else {
+                theme::TX_2
             };
             let row_id = SharedString::from(format!("tree-{}", rel.display()));
             let rel_click = rel.clone();
-            let row = div()
+            let mut row = div()
                 .id(row_id)
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .px_3()
-                .py(px(1.0))
-                .pl(px((12 + depth * 10) as f32))
+                .h(px(22.0))
+                .mx(px(6.0))
+                .pr(px(8.0))
+                .pl(px((8 + depth * 12) as f32))
                 .text_xs()
-                .rounded(px(3.0))
-                .hover(|s| s.bg(rgb(theme::BG_3)))
-                .child(div().w(px(10.0)).text_color(rgb(theme::TX_5)).child(arrow))
-                .child(div().w(px(10.0)).text_color(rgb(fg)).child(glyph))
-                .child(div().text_color(rgb(fg)).child(name))
-                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                    if is_dir {
-                        this.toggle_dir(rel_click.clone(), cx);
-                    } else {
-                        this.open_workspace_file(rel_click.clone(), cx);
-                    }
-                }));
+                .rounded(px(theme::R_SM));
+            if is_active {
+                row = row.bg(rgb(theme::ACCENT_SOFT));
+            } else {
+                row = row.hover(|s| s.bg(rgb(theme::BG_3)));
+            }
+            row = row
+                .child(
+                    div()
+                        .w(px(12.0))
+                        .text_color(rgb(theme::TX_4))
+                        .child(chevron),
+                )
+                .child(icon)
+                .child(div().flex_1().text_color(rgb(name_color)).child(name));
+            if is_modified {
+                row = row.child(
+                    div()
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .rounded(px(2.5))
+                        .bg(rgb(theme::WARN)),
+                );
+            } else if is_active {
+                row = row.child(
+                    div()
+                        .w(px(4.0))
+                        .h(px(4.0))
+                        .rounded(px(2.0))
+                        .bg(rgb(theme::ACCENT)),
+                );
+            }
+            row = row.on_click(cx.listener(move |this, _ev, _win, cx| {
+                if is_dir {
+                    this.toggle_dir(rel_click.clone(), cx);
+                } else {
+                    this.open_workspace_file(rel_click.clone(), cx);
+                }
+            }));
             list = list.child(row);
         }
 
