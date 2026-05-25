@@ -312,13 +312,14 @@ pub(crate) fn strip_condition_wrap(condition: &str, kind: Option<BpKind>) -> Str
 /// Map a [`console::LogLevel`] to a rendering colour.
 pub(crate) fn log_level_color(level: console::LogLevel) -> u32 {
     use console::LogLevel::*;
+    // Mirrors the design's `.log-row .lvl` palette: log dims to tertiary,
+    // debug/trace go magenta, the rest carry their semantic colour.
     match level {
-        Log => theme::TX_1,
+        Log => theme::TX_3,
         Info => theme::INFO,
         Warn => theme::WARN,
         Error => theme::ERROR,
-        Debug => theme::TX_2,
-        Trace => theme::TX_3,
+        Debug | Trace => theme::MAGENTA,
     }
 }
 
@@ -2368,18 +2369,42 @@ impl AtomioWindow {
                 self.console_filter.label()
             ),
         };
-        let mut list = div().flex().flex_col().px_3().py_1().text_xs();
-        list = list.child(div().text_color(rgb(theme::TX_4)).pb_1().child(header));
+        let mut list = div().flex().flex_col().py_1().text_xs();
+        list = list.child(
+            div()
+                .px_3()
+                .pb_1()
+                .text_color(rgb(theme::TX_4))
+                .child(header),
+        );
         if entries.is_empty() {
             let msg = if matches!(self.console_filter, console::LevelFilter::All) {
                 "(no entries — cmd+shift+d to connect)"
             } else {
                 "(no entries match the filter — Console: Show All to reset)"
             };
-            list = list.child(div().text_color(rgb(theme::TX_4)).child(msg));
+            list = list.child(div().px_3().text_color(rgb(theme::TX_4)).child(msg));
         } else {
             for (idx, (entry, count)) in entries.into_iter().enumerate() {
-                let tag_color = log_level_color(entry.level);
+                use console::LogLevel::*;
+                let level = entry.level;
+                // Level-tag colour from the shared helper (design palette);
+                // the message tints whole-line for errors/warnings.
+                let lvl_color = log_level_color(level);
+                let msg_color = match level {
+                    Error => theme::ERROR,
+                    Warn => theme::WARN,
+                    Debug | Trace => theme::TX_3,
+                    _ => theme::TX_1,
+                };
+                // Left rail: red for errors, amber for warnings, otherwise
+                // the pane background so the rail is invisible but every
+                // row's text still aligns.
+                let rail = match level {
+                    Error => theme::ERROR,
+                    Warn => theme::WARN,
+                    _ => theme::BG_2,
+                };
                 let location_label = entry
                     .location
                     .as_ref()
@@ -2391,16 +2416,28 @@ impl AtomioWindow {
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .py(px(1.0))
+                    .pl_3()
+                    .pr_3()
+                    .border_l_2()
+                    .border_color(rgb(rail));
+                if matches!(level, Error) {
+                    row = row.bg(rgb(theme::ERROR_SOFT));
+                } else {
+                    row = row.hover(|s| s.bg(rgb(theme::BG_3)));
+                }
+                row = row
                     .child(
                         div()
-                            .w(px(36.0))
-                            .text_color(rgb(tag_color))
-                            .child(entry.level.tag()),
+                            .w(px(34.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(lvl_color))
+                            .child(level.tag()),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .text_color(rgb(theme::TX_1))
+                            .text_color(rgb(msg_color))
                             .child(entry.message.clone()),
                     );
                 if count > 1 {
