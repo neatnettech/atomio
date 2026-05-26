@@ -2066,7 +2066,8 @@ impl AtomioWindow {
             .flex()
             .flex_col()
             .pb_2()
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.tree_scroll);
         let mut collapsed_until_depth: Option<usize> = None;
         for entry in ws.files() {
             if let Some(d) = collapsed_until_depth {
