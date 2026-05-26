@@ -545,6 +545,7 @@ impl AtomioWindow {
                     Ok(buf) => {
                         this.state.replace_buffer(buf);
                         this.record_loaded_mtime(&path);
+                        this.reveal_open_file_in_tree();
                         this.status = format!("opened {}", path.display()).into();
                     }
                     Err(e) => {
@@ -750,6 +751,7 @@ impl AtomioWindow {
                 self.state.set_read_only(false);
                 self.current_url = None;
                 self.record_loaded_mtime(&abs);
+                self.reveal_open_file_in_tree();
                 self.status = format!("opened {}", rel.display()).into();
             }
             Err(e) => {
@@ -757,6 +759,32 @@ impl AtomioWindow {
             }
         }
         cx.notify();
+    }
+
+    /// Expand the open file's ancestor directories in the file tree so it
+    /// shows up (highlighted) instead of staying hidden inside a collapsed
+    /// folder -- the "reveal active file" behaviour. No-op without a
+    /// project, or when the open file lives outside the project root.
+    /// Idempotent: re-expanding an already-open directory does nothing.
+    fn reveal_open_file_in_tree(&mut self) {
+        let rel = {
+            let Some(ws) = self.workspace.as_ref() else {
+                return;
+            };
+            let Some(path) = self.state.buffer.path() else {
+                return;
+            };
+            match path.strip_prefix(ws.root()) {
+                Ok(r) => r.to_path_buf(),
+                Err(_) => return,
+            }
+        };
+        for ancestor in rel.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            self.expanded_dirs.insert(ancestor.to_path_buf());
+        }
     }
 
     fn on_revert_to_saved(
