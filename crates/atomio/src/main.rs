@@ -312,6 +312,9 @@ struct AtomioWindow {
     /// are relative to `workspace.root()`. Empty on first open so the
     /// tree shows only top-level entries until the user clicks.
     expanded_dirs: HashSet<PathBuf>,
+    /// Scroll handle for the file-tree list, so opening a file can scroll
+    /// its row into view (see `reveal_open_file_in_tree`).
+    tree_scroll: gpui::ScrollHandle,
     /// Filesystem watcher tied to the current workspace root. `None`
     /// when no project is open or when watcher spawn failed (rare;
     /// usually means the root vanished between picker + watch). The
@@ -785,6 +788,40 @@ impl AtomioWindow {
             }
             self.expanded_dirs.insert(ancestor.to_path_buf());
         }
+        // Now that its folders are open, scroll the file's row into view.
+        // The handle defers the scroll to the next prepaint, so it lands
+        // against the post-expand row layout.
+        if let Some(ix) = self.tree_visible_index(&rel) {
+            self.tree_scroll.scroll_to_item(ix);
+        }
+    }
+
+    /// Row index of `target` among the file-tree rows that are currently
+    /// visible (i.e. not hidden under a collapsed directory), mirroring the
+    /// order `render_files_body` emits them. `None` if it isn't visible.
+    fn tree_visible_index(&self, target: &Path) -> Option<usize> {
+        use workspace::FileKind;
+        let ws = self.workspace.as_ref()?;
+        let mut idx = 0usize;
+        let mut collapsed_until: Option<usize> = None;
+        for entry in ws.files() {
+            if let Some(d) = collapsed_until {
+                if entry.depth > d {
+                    continue;
+                }
+                collapsed_until = None;
+            }
+            if entry.path.as_path() == target {
+                return Some(idx);
+            }
+            let is_dir = entry.kind == FileKind::Directory;
+            let is_open = is_dir && self.expanded_dirs.contains(&entry.path);
+            if is_dir && !is_open {
+                collapsed_until = Some(entry.depth);
+            }
+            idx += 1;
+        }
+        None
     }
 
     fn on_revert_to_saved(
@@ -2798,6 +2835,7 @@ fn main() {
                             workspace,
                             recents,
                             expanded_dirs: HashSet::new(),
+                            tree_scroll: gpui::ScrollHandle::new(),
                             fs_watcher,
                             terminals: Vec::new(),
                             active_terminal: 0,
