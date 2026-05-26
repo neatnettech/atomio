@@ -2120,6 +2120,18 @@ impl AtomioWindow {
             } else {
                 theme::TX_2
             };
+            // Indent guides: one faint vertical rule per ancestor level
+            // (Zed-style) instead of a flat left pad.
+            let mut guides = div().flex().flex_row().flex_shrink_0();
+            for _ in 0..depth {
+                guides = guides.child(
+                    div()
+                        .w(px(12.0))
+                        .h(px(22.0))
+                        .border_l_1()
+                        .border_color(rgb(theme::LINE_3)),
+                );
+            }
             let row_id = SharedString::from(format!("tree-{}", rel.display()));
             let rel_click = rel.clone();
             let mut row = div()
@@ -2131,7 +2143,7 @@ impl AtomioWindow {
                 .h(px(22.0))
                 .mx(px(6.0))
                 .pr(px(8.0))
-                .pl(px((8 + depth * 12) as f32))
+                .pl(px(8.0))
                 .text_xs()
                 .rounded(px(theme::R_SM));
             if is_active {
@@ -2140,6 +2152,7 @@ impl AtomioWindow {
                 row = row.hover(|s| s.bg(rgb(theme::BG_3)));
             }
             row = row
+                .child(guides)
                 .child(
                     div()
                         .w(px(12.0))
